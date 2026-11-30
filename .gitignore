@@ -14,10 +14,12 @@ dist/
 # Data / runtime (keep dir, ignore contents)
 data/*
 !data/.gitkeep
+backend/data/
 
 # Env / secrets
 .env
 .env.*
+!.env.example
 
 # OS / editor
 .DS_Store
