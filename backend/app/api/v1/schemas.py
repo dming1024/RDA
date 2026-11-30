@@ -32,3 +32,31 @@ class TaskOut(BaseModel):
     analysis_type: str | None
     state: str
     created_at: datetime
+
+
+class MessageCreate(BaseModel):
+    content: str
+    role: str = "user"
+    message_type: str = "text"
+
+
+class MessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    task_id: str
+    role: str
+    message_type: str
+    content: str
+    created_at: datetime
+
+
+class ContextItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    field_key: str
+    value_json: dict | None
+    status: str
+    source: str | None
+    evidence_text: str | None
+    is_required: bool
+    invalidates_dependents: bool
+    version: int
