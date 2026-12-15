@@ -81,6 +81,27 @@ def test_run_skill_success(tmp_path):
     assert summary == {"label": "demo", "n": 3, "scale": 2.0}
 
 
+def test_run_skill_with_relative_workspace_path(tmp_path, monkeypatch):
+    contract = _fake_skill(tmp_path)
+    data = tmp_path / "input.txt"
+    data.write_text("a\nb\n")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    ws = TaskWorkspace.create(Path("data") / "workspaces", "p", "t")
+
+    result = run_skill(
+        contract,
+        inputs={"data": data},
+        params={"label": "rel"},
+        workspace=ws,
+    )
+
+    assert result.ok and result.exit_code == 0
+    assert result.artifacts
+    assert (cwd / "data" / "workspaces" / "p" / "t" / "logs" / "run.log").is_file()
+
+
 def test_run_skill_rejects_unknown_input(tmp_path):
     contract = _fake_skill(tmp_path)
     data = tmp_path / "input.txt"

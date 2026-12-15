@@ -135,8 +135,32 @@ def _contains_any(text_lower: str, needles: tuple[str, ...]) -> bool:
     return any(n in text_lower for n in needles)
 
 
+_SKILL_PATH_RE = re.compile(
+    r"(?<![\w.])/(?:[^\s,;'\"()，。、；：！？]+)"
+    r"|[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt|xlsx|rds|h5ad)\b",
+    re.IGNORECASE,
+)
+
+
+def _trigger_matches(keyword: str, text: str) -> bool:
+    """Match a trigger without false positives inside paths/identifiers.
+
+    Pure ASCII triggers (e.g. ora, gsea, qc) require identifier boundaries;
+    Chinese triggers stay substring matches.
+    """
+    kw = keyword.lower().strip()
+    if not kw:
+        return False
+    if kw.isascii() and re.search(r"[a-z]", kw):
+        pattern = rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])"
+        return re.search(pattern, text) is not None
+    return kw in text
+
+
 def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
-    text = (content or "").lower()
+    # Ignore file paths / filenames when detecting skill keywords so a path
+    # like "/data/rda_ora_test/de_result.csv" does not trigger "ora".
+    text = _SKILL_PATH_RE.sub(" ", (content or "")).lower()
     preferred = list(SKILL_KEYWORDS)
     ordered = [name for name in preferred if name in registry]
     ordered += [name for name in registry.names() if name not in ordered]
@@ -145,7 +169,7 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
         contract = registry.get(skill_name)
         keywords = contract.triggers or SKILL_KEYWORDS.get(skill_name, ())
         hit_len = max(
-            (len(k) for k in keywords if k and k.lower() in text),
+            (len(k) for k in keywords if k and _trigger_matches(k, text)),
             default=0,
         )
         if hit_len <= 0:
@@ -157,7 +181,9 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
     if best is not None:
         return best[2]
     # Word-boundary check for English "de".
-    if "differential_expression" in registry and re.search(r"\bde\b", text):
+    if "differential_expression" in registry and re.search(
+        r"(?<![a-z0-9_])de(?![a-z0-9_])", text
+    ):
         return "differential_expression"
     return None
 

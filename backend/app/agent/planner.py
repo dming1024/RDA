@@ -340,6 +340,23 @@ def _plan_with_tools(
             if status == "user_confirmed"
             else "inferred from LLM tool call"
         )
+        if status == "agent_inferred" and files:
+            token = raw.strip()
+            found = next(
+                (
+                    item
+                    for item in files
+                    if token in (item["path"], item["rel_path"], item["name"])
+                ),
+                None,
+            )
+            if found is None:
+                found = find_mentioned_file(files, token)
+            if found is not None:
+                # The user already confirmed the project data directory; an
+                # LLM mapping to one of its discovered files is grounded.
+                status = "user_confirmed"
+                evidence = f"matched discovered project file: {found['rel_path']}"
         inputs.append(FieldPatch(key, value, status, "llm_tool", evidence))
 
     params: list[FieldPatch] = []

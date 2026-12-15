@@ -26,6 +26,21 @@ def test_detect_skill_routing(registry):
     assert detect_skill("今天天气怎么样", registry) is None
 
 
+def test_detect_skill_ignores_keywords_inside_paths(registry):
+    assert (
+        detect_skill("对 /root/rda_ora_test/de_result_10sig.csv 做可视化", registry)
+        == "visualize_de"
+    )
+    assert (
+        detect_skill("对 /root/gsea_test/de_result.csv 做GSEA预排序分析", registry)
+        == "gsea_prerank"
+    )
+    assert (
+        detect_skill("对 /root/rda_ora_test/de_result.csv 做富集分析", registry)
+        == "enrichment_analysis"
+    )
+
+
 def test_classify_question_vs_action(registry):
     assert classify_intent("结果有哪些显著基因？", registry=registry,
                            pending=None, last_skill=None)[0] == "question"
