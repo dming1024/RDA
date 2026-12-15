@@ -26,12 +26,32 @@ _MAX_FILES = 200
 _MAX_DEPTH = 3
 
 
-def _guess_role(name: str, suffix: str) -> str:
+_GROUP_LIKE_COLUMNS = ("group", "condition", "treatment", "class", "status", "type")
+_GENE_ID_COLUMNS = ("gene", "genes", "gene_id", "geneid", "feature", "feature_id", "id", "symbol")
+
+
+def _schema_role(columns: list[str]) -> str | None:
+    """Infer a file's role from its header schema (independent of filename)."""
+    cols = [c.strip().lower() for c in columns if c and c.strip()]
+    if not cols:
+        return None
+    col_set = set(cols)
+    if "sample" in col_set and any(c in col_set for c in _GROUP_LIKE_COLUMNS):
+        return "group"
+    if len(cols) >= 3 and cols[0] in _GENE_ID_COLUMNS:
+        return "counts"
+    return None
+
+
+def _guess_role(name: str, suffix: str, columns: list[str] | None = None) -> str:
     lower = name.lower()
     if suffix == ".gmt":
         return "gene_sets"
     if any(token in lower for token in ("de_result", "de_result.csv", "_de.", "deg", "diff")):
         return "de_result"
+    schema_role = _schema_role(columns or [])
+    if schema_role is not None:
+        return schema_role
     if any(token in lower for token in ("group", "sample", "design", "meta", "pheno")):
         return "group"
     if any(token in lower for token in ("count", "expr", "matrix", "tpm", "fpkm", "cpm")):
@@ -109,7 +129,7 @@ def scan_project_files(
                     "name": child.name,
                     "suffix": suffix,
                     "size_bytes": child.stat().st_size,
-                    "role": _guess_role(child.name, suffix),
+                    "role": _guess_role(child.name, suffix, header),
                     "columns": header,
                     "file_format": suffix.lstrip("."),
                 }
@@ -192,6 +212,14 @@ def match_inputs_from_files(
                 score += 6
             if input_key == "counts" and item["columns"] and len(item["columns"]) >= 2:
                 score += 1
+            if input_key == "group" and item["columns"]:
+                schema = _schema_role(item["columns"])
+                if schema == "group":
+                    score += 6
+            if input_key == "counts" and item["columns"]:
+                schema = _schema_role(item["columns"])
+                if schema == "counts":
+                    score += 5
             if input_key == "de_result" and item["columns"]:
                 cols = {c.lower() for c in item["columns"]}
                 if {"gene", "logfc", "padj"} <= cols:

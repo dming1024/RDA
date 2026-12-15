@@ -15,6 +15,7 @@ Two calling styles are supported:
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -90,13 +91,26 @@ class OpenAICompatProvider:
             method="POST",
         )
         request.add_header("Content-Type", "application/json")
+        request.add_header("Accept", "application/json")
+        request.add_header("User-Agent", "rda/0.1")
         if self.api_key:
             request.add_header("Authorization", f"Bearer {self.api_key}")
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise LLMError(f"LLM request failed: {exc}") from exc
+        attempts = 3
+        last_exc: Exception | None = None
+        payload: Any = None
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise LLMError(f"LLM request failed: {exc}") from exc
+        if last_exc is not None and payload is None:
+            raise LLMError(f"LLM request failed: {last_exc}") from last_exc
         if not isinstance(payload, dict):
             raise LLMError("malformed LLM response: payload is not an object")
         return payload

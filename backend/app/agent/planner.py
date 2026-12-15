@@ -29,6 +29,7 @@ from app.agent.tooling import (
     TOOL_SYSTEM_PROMPT,
     build_tool_definitions,
 )
+from app.execution.discovery import find_mentioned_file
 from app.skills.contract import SkillContract, SkillContractError, check_param_value
 from app.skills.registry import SkillRegistry
 
@@ -61,7 +62,10 @@ SYSTEM_PROMPT = (
     "trigger, clarification and parameter guidance when planning.\n"
     "- For inputs, value must be an absolute path, a filename/relative path from the "
     "discovered files, or an artifact reference 'latest:<artifact_name>' when an "
-    "upstream artifact satisfies that input (e.g. de_result from a previous step).\n"
+    "upstream artifact satisfies that input (e.g. de_result from a previous step). "
+    "Discovered files can have arbitrary names: use each file's name and column "
+    "headers to map it to the right input semantically rather than relying only on "
+    "filename keywords.\n"
     "- Mark status 'user_confirmed' only for values the user explicitly stated in "
     "this or earlier turns; use 'agent_inferred' for inferred values.\n"
     "- For questions, put the answer in 'answer' based only on memory/results; never "
@@ -484,6 +488,88 @@ def _plan_with_json(
         note="; ".join(notes) if notes else None,
         llm_intent=True,
     )
+
+
+INPUT_MATCH_SYSTEM_PROMPT = (
+    "You map discovered local data files to a scientific analysis skill's input slots. "
+    "File names may be arbitrary; infer each file's role from its file name, column "
+    "headers (e.g. gene-id column plus sample columns for an expression matrix; "
+    "sample/group-like columns for a sample metadata table) and the user's message. "
+    "Do not rely on a fixed filename vocabulary. "
+    'Reply with STRICT JSON only: {"mapping": {<input_key>: <file name or relative path>}}. '
+    "Only include inputs confidently mapped to an existing discovered file; omit uncertain ones."
+)
+
+
+def match_inputs_with_llm(
+    contract: SkillContract,
+    files: list[dict[str, Any]],
+    provider: LLMProvider,
+    *,
+    user_message: str | None = None,
+    only_keys: list[str] | None = None,
+) -> tuple[dict[str, str], str | None]:
+    """Let the LLM map discovered files to skill inputs by meaning, not filename rules."""
+    if not files:
+        return {}, None
+    wanted = set(only_keys) if only_keys is not None else set(contract.inputs)
+    payload = json.dumps(
+        {
+            "skill": contract.name,
+            "inputs": [
+                {
+                    "key": key,
+                    "required": spec.required,
+                    "description": spec.description,
+                }
+                for key, spec in contract.inputs.items()
+                if key in wanted
+            ],
+            "discovered_files": [
+                {
+                    "name": f["name"],
+                    "rel_path": f["rel_path"],
+                    "path": f["path"],
+                    "columns": f.get("columns", []),
+                }
+                for f in files
+            ],
+            "user_message": user_message or "",
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    try:
+        raw = provider.complete_json(INPUT_MATCH_SYSTEM_PROMPT, payload)
+        data = json.loads(strip_fence(raw))
+    except (LLMError, ValueError, TypeError, AttributeError, NotImplementedError) as exc:
+        return {}, f"LLM input matching failed ({exc})"
+    if not isinstance(data, dict):
+        return {}, "LLM input matching returned a non-object"
+    raw_mapping = data.get("mapping", data)
+    if not isinstance(raw_mapping, dict):
+        return {}, "LLM input matching returned a non-object mapping"
+    matched: dict[str, str] = {}
+    notes: list[str] = []
+    for key, value in raw_mapping.items():
+        if key not in contract.inputs or key not in wanted:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            continue
+        token = value.strip()
+        found = None
+        for item in files:
+            if token in (item["path"], item["rel_path"], item["name"]):
+                found = item
+                break
+        if found is None:
+            found = find_mentioned_file(files, token)
+        if found is None:
+            notes.append(f"LLM mapped {key} to unknown file {token!r}")
+            continue
+        matched[key] = found["path"]
+    note = "; ".join(notes) if notes else None
+    return matched, note
 
 
 def plan_with_llm(

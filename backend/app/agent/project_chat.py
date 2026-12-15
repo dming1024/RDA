@@ -48,7 +48,7 @@ from app.agent.memory import (
     update_memory_after_run,
     upsert_project_field,
 )
-from app.agent.planner import plan_with_llm
+from app.agent.planner import match_inputs_with_llm, plan_with_llm
 from app.agent.rules import (
     ProjectExtraction,
     is_affirmative,
@@ -730,6 +730,65 @@ def _execute_task(
     )
 
 
+def _fill_missing_inputs_with_llm(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    provider: LLMProvider | None,
+    user_message: str | None,
+    notes: list[str],
+) -> None:
+    """Use the LLM to semantically map discovered files to still-missing inputs."""
+    if provider is None or isinstance(provider, DisabledProvider) or not files:
+        return
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    ctx_map = get_context_map(db, task.id)
+    missing_keys: list[str] = []
+    for key, spec in contract.inputs.items():
+        if not spec.required:
+            continue
+        row = ctx_map.get(key)
+        value = (row.value_json or {}).get("value") if row is not None else None
+        present = (
+            row is not None
+            and isinstance(value, str)
+            and Path(value).is_file()
+            and (path_is_allowed(value, roots) or value in trusted)
+        )
+        if not present:
+            missing_keys.append(key)
+    if not missing_keys:
+        return
+    matched, note = match_inputs_with_llm(
+        contract,
+        files,
+        provider,
+        user_message=user_message,
+        only_keys=missing_keys,
+    )
+    required = set(required_keys(contract))
+    for key, path in matched.items():
+        found = find_mentioned_file(files, path)
+        evidence = found["rel_path"] if found else path
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=key,
+            value=path,
+            status="user_confirmed",
+            source="llm_discovery",
+            evidence=f"LLM matched discovered file: {evidence}",
+            is_required=key in required,
+        )
+        notes.append(f"LLM matched input {key}: {evidence}")
+    if note:
+        notes.append(note)
+
+
 def _resume_task_after_data_root(
     db: Session,
     *,
@@ -740,6 +799,7 @@ def _resume_task_after_data_root(
     roots: list[str],
     path_prefix: str,
     note: str | None,
+    provider: LLMProvider | None = None,
 ) -> ProjectChatResult:
     """Continue a pending task once the user confirms the data directory."""
     task = db.get(Task, pending["task_id"])
@@ -826,6 +886,18 @@ def _resume_task_after_data_root(
             evidence="inherited from project context",
             is_required=key in required,
         )
+
+    _fill_missing_inputs_with_llm(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        files=files,
+        roots=roots,
+        provider=provider,
+        user_message=None,
+        notes=notes,
+    )
 
     trusted, _ = _trusted_artifact_map(db, project.id)
     ctx_map = get_context_map(db, task.id)
@@ -1060,6 +1132,11 @@ def handle_project_chat(
                         roots=roots,
                         path_prefix=path_prefix,
                         note=path_note,
+                        provider=(
+                            None
+                            if llm is None or isinstance(llm, DisabledProvider)
+                            else llm
+                        ),
                     )
                 file_names = [f["name"] for f in files]
                 if file_names:
@@ -1575,6 +1652,18 @@ def handle_project_chat(
             degraded=extraction.degraded,
             note=_join_notes(*notes, "waiting for data directory confirmation"),
         )
+
+    _fill_missing_inputs_with_llm(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        files=files,
+        roots=roots,
+        provider=provider,
+        user_message=content,
+        notes=notes,
+    )
 
     trusted, _ = _trusted_artifact_map(db, project.id)
     ctx_map = get_context_map(db, task.id)
