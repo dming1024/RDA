@@ -265,3 +265,62 @@ class ProvenanceRecord(Base):
     record_type: Mapped[str] = mapped_column(String, nullable=False)
     payload_json: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class ProjectContext(Base):
+    """Project-level durable memory shared across tasks (continuous analysis).
+
+    Keys are namespaced, e.g. ``input:counts``, ``param:contrast``,
+    ``last_summary``, ``latest_artifact:de_result``, ``pending_task_id``.
+    ``value_json`` is always ``{"value": <json-serialisable>}``.
+    """
+
+    __tablename__ = "project_contexts"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    field_key: Mapped[str] = mapped_column(String, nullable=False)
+    value_json: Mapped[dict | None] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String, default="missing")
+    source: Mapped[str | None] = mapped_column(String)
+    evidence_text: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    __table_args__ = (
+        UniqueConstraint("project_id", "field_key", name="uq_pctx_project_field"),
+        CheckConstraint(
+            f"status IN {enums.sql_in(enums.CONTEXT_STATUSES)}", name="ck_pctx_status"
+        ),
+    )
+
+
+class ProjectContextRevision(Base):
+    __tablename__ = "project_context_revisions"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    field_key: Mapped[str] = mapped_column(String, nullable=False)
+    prev_value_json: Mapped[dict | None] = mapped_column(JSON)
+    new_value_json: Mapped[dict | None] = mapped_column(JSON)
+    prev_status: Mapped[str | None] = mapped_column(String)
+    new_status: Mapped[str | None] = mapped_column(String)
+    source: Mapped[str | None] = mapped_column(String)
+    evidence_text: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class ProjectMessage(Base):
+    """Project-scoped conversation history (spans tasks)."""
+
+    __tablename__ = "project_messages"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"))
+    role: Mapped[str] = mapped_column(String, default="user")
+    message_type: Mapped[str] = mapped_column(String, default="text")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_json: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    __table_args__ = (
+        CheckConstraint(f"role IN {enums.sql_in(enums.MESSAGE_ROLES)}", name="ck_pmsg_role"),
+    )

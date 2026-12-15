@@ -1,0 +1,199 @@
+"""Result interpretation and grounded question answering for project chat."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from app.agent.llm import LLMError, LLMProvider
+from app.agent.rules import strip_fence
+
+INTERPRET_SYSTEM_PROMPT = (
+    "You are interpreting the result of a completed scientific analysis skill. "
+    "Use ONLY the provided structured summary, artifact names and preview rows; "
+    "never invent numbers or biological claims not supported by the data. "
+    "If skill_instructions includes result-interpretation guidance, follow it. "
+    "Reply with STRICT JSON only: {\"summary\": <string>}. "
+    "Answer in the same language as the user's request when known, otherwise Chinese. "
+    "Keep it concise (2-5 sentences): key counts, method/contrast if present, "
+    "caveats (e.g. exploratory vs confirmatory, warnings), and next-step hints."
+)
+
+
+def deterministic_summary(
+    skill: str, summary: dict[str, Any] | None, artifact_names: list[str]
+) -> str:
+    s = summary or {}
+    artifacts = "、".join(artifact_names) if artifact_names else "（无产物）"
+    if skill == "differential_expression":
+        text = (
+            f"差异表达分析完成（方法 {s.get('method')}，对比 {s.get('contrast')}，"
+            f"推断类型 {s.get('inference_type')}）。共检验 {s.get('n_tested')} 个基因，"
+            f"显著 {s.get('n_significant')} 个（上调 {s.get('n_up')}，下调 {s.get('n_down')}；"
+            f"padj < {s.get('padj_cutoff')} 且 |logFC| > {s.get('lfc_cutoff')}）。"
+        )
+    elif skill == "explore_data":
+        warnings = s.get("warnings") or []
+        text = (
+            f"数据探索与质控完成：{s.get('n_genes')} 个基因，{s.get('n_samples')} 个样本，"
+            f"{s.get('n_groups')} 个分组；文库大小中位数 {s.get('median_library_size')}，"
+            f"警告 {len(warnings) if isinstance(warnings, list) else 0} 条。"
+        )
+    elif skill == "enrichment_analysis":
+        text = (
+            f"富集分析完成（方向 {s.get('direction')}，基因集来源 {s.get('gene_set_source')}）："
+            f"选中 {s.get('n_selected_genes')} 个基因，背景 {s.get('n_background_genes')} 个基因，"
+            f"检验 {s.get('n_pathways_tested')} 个基因集，显著 "
+            f"{s.get('n_significant_pathways')} 个；最显著通路：{s.get('top_pathway')}。"
+        )
+    elif skill == "visualize_de":
+        text = (
+            f"差异结果可视化完成：共 {s.get('n_genes')} 个基因，显著 {s.get('n_significant')} 个"
+            f"（上调 {s.get('n_up')}，下调 {s.get('n_down')}），绘制前 {s.get('n_plotted')} 个基因。"
+        )
+    elif skill == "gsea_prerank":
+        text = (
+            f"预排序基因集富集分析完成（排序指标 {s.get('ranking_metric')}，"
+            f"基因集来源 {s.get('gene_set_source')}）：纳入 {s.get('n_genes')} 个基因，"
+            f"检验 {s.get('n_pathways_tested')} 个基因集，显著 "
+            f"{s.get('n_significant_pathways')} 个；最显著通路：{s.get('top_pathway')}。"
+        )
+    elif skill == "sample_clustering":
+        warnings = s.get("warnings") or []
+        text = (
+            f"样本聚类分析完成：{s.get('n_samples')} 个样本，使用 {s.get('n_genes_used')} 个高变基因，"
+            f"聚类数 {s.get('n_clusters')}（连接方式 {s.get('linkage')}，"
+            f"平均样本相关系数 {s.get('mean_offdiag_correlation')}；"
+            f"警告 {len(warnings) if isinstance(warnings, list) else 0} 条）。"
+        )
+    else:
+        text = f"技能 {skill} 执行完成：" + json.dumps(s, ensure_ascii=False, default=str)[:500] + "。"
+    if artifact_names:
+        text += f"产物：{artifacts}。"
+    text += "可继续对结果做富集分析、可视化或询问结果含义。"
+    return text
+
+
+def interpret_result(
+    *,
+    skill: str,
+    summary: dict[str, Any] | None,
+    artifact_names: list[str],
+    preview: list[dict[str, Any]] | None,
+    provider: LLMProvider | None,
+    user_message: str | None = None,
+    skill_instructions: str | None = None,
+) -> tuple[str, bool, str | None]:
+    fallback = deterministic_summary(skill, summary, artifact_names)
+    if provider is None:
+        return fallback, True, "LLM disabled; used template interpretation"
+
+    payload = json.dumps(
+        {
+            "skill": skill,
+            "skill_instructions": (skill_instructions or "")[:6000],
+            "summary": summary,
+            "artifacts": artifact_names,
+            "preview_rows": preview or [],
+            "user_message": user_message or "",
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    try:
+        raw = provider.complete_json(INTERPRET_SYSTEM_PROMPT, payload)
+        data = json.loads(strip_fence(raw))
+        if not isinstance(data, dict):
+            raise ValueError("interpretation JSON must be an object")
+        text = data.get("summary")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("interpretation JSON missing non-empty 'summary'")
+        return text.strip(), False, None
+    except (LLMError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+        return fallback, True, f"LLM interpretation failed ({exc}); used template interpretation"
+
+
+def _artifact_lines(memory: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for key, value in sorted(memory.items()):
+        if key.startswith("latest_artifact:") and isinstance(value, dict):
+            lines.append(
+                f"- {value.get('artifact', key)}（{value.get('kind')}）：{value.get('path')}"
+            )
+    return lines
+
+
+def deterministic_answer(
+    content: str | None,
+    memory: dict[str, Any],
+    *,
+    project_name: str,
+) -> str:
+    text = (content or "").lower()
+    lines: list[str] = []
+
+    def _add_summary(skill: str) -> bool:
+        summary = memory.get(f"summary:{skill}")
+        if isinstance(summary, dict) and summary:
+            lines.append(deterministic_summary(skill, summary, []).replace("可继续对结果做富集分析、可视化或询问结果含义。", ""))
+            return True
+        return False
+
+    if any(k in text for k in ("富集", "enrich", "通路", "pathway")):
+        if not _add_summary("enrichment_analysis"):
+            lines.append("项目中尚无富集分析结果。可先完成差异分析，再说“对结果做富集分析”。")
+    elif any(k in text for k in ("质控", "qc", "样本", "基因数", "pca", "探索")):
+        if not _add_summary("explore_data"):
+            lines.append("项目中尚无数据探索/质控结果。可以说“先做数据质控探索”。")
+    elif any(k in text for k in ("可视化", "画图", "图", "plot", "可视化结果")):
+        if not _add_summary("visualize_de"):
+            lines.append("项目中尚无差异结果可视化产物。可对已有差异结果说“画 top 基因图”。")
+    elif any(
+        k in text
+        for k in ("显著", "上调", "下调", "多少", "几个", "差异", "结果", "summary", "summary")
+    ):
+        if not _add_summary("differential_expression"):
+            if not _add_summary(str(memory.get("last_skill") or "")):
+                lines.append("项目中尚无已完成的差异分析结果。")
+
+    if any(k in text for k in ("参数", "方法", "对比", "contrast", "method", "阈值", "阈值")):
+        last_skill = memory.get("last_skill")
+        params = memory.get(f"params:{last_skill}") if last_skill else None
+        if isinstance(params, dict) and params:
+            lines.append(
+                "上次运行的参数："
+                + "、".join(f"{k}={v}" for k, v in params.items() if v is not None)
+                + "。"
+            )
+
+    if any(k in text for k in ("文件", "产物", "结果在哪", "路径", "artifact", "产物路径", "图在哪")):
+        arts = _artifact_lines(memory)
+        if arts:
+            lines.append("当前可用的最新产物：\n" + "\n".join(arts))
+        else:
+            lines.append("项目中尚无已生成的产物。")
+
+    if not lines:
+        last_task = memory.get("last_task_id")
+        last_skill = memory.get("last_skill")
+        summary_parts = [f"项目「{project_name}」"]
+        if last_task:
+            summary_parts.append(f"最近完成的分析是 {last_skill}")
+        known_inputs = [
+            f"{k.split(':', 1)[1]}={v}"
+            for k, v in memory.items()
+            if k.startswith("input:") and isinstance(v, str)
+        ]
+        if known_inputs:
+            summary_parts.append("已知数据：" + "、".join(known_inputs[:4]))
+        arts = _artifact_lines(memory)
+        if arts:
+            summary_parts.append("已有产物：\n" + "\n".join(arts))
+        else:
+            summary_parts.append(
+                "尚未完成分析。你可以直接描述需求与数据路径，例如"
+                "“比较 treated 和 control 做差异分析”，或指定项目目录中的 counts/group 文件。"
+            )
+        lines.append("；".join(summary_parts) + "。")
+
+    return "\n".join(lines)

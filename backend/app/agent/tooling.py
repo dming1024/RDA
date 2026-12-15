@@ -1,0 +1,177 @@
+"""Native tool/function-calling definitions generated from skill contracts.
+
+Every skill's ``skill.md`` frontmatter becomes an OpenAI-compatible function
+tool (its instructions become the tool description), so the LLM can select a
+skill and fill arguments through native tool calling instead of ad-hoc JSON or
+regex keyword matching. Two orchestration tools cover Q&A and cancellation.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.agent.retrieval import select_skills
+from app.skills.contract import SkillContract
+from app.skills.registry import SkillRegistry
+
+ANSWER_QUESTION_TOOL = "answer_question"
+CANCEL_PENDING_TOOL = "cancel_pending_analysis"
+DEFAULT_TOOL_TOP_K = 12
+
+_JSON_TYPES = {
+    "string": "string",
+    "number": "number",
+    "integer": "integer",
+    "boolean": "boolean",
+}
+
+MAX_TOOL_INSTRUCTIONS_CHARS = 4000
+
+
+def skill_tool_schema(contract: SkillContract) -> dict[str, Any]:
+    properties: dict[str, Any] = {}
+    for key, spec in contract.inputs.items():
+        desc = spec.description or f"Input file for {key}."
+        properties[key] = {
+            "type": "string",
+            "description": (
+                f"{desc} Provide an absolute path, a filename/relative path from "
+                "the discovered project files, or 'latest:<artifact_name>' for an "
+                "upstream artifact."
+            ),
+        }
+    for key, spec in contract.params.items():
+        prop: dict[str, Any] = {
+            "type": _JSON_TYPES.get(spec.type, "string"),
+        }
+        if spec.description:
+            prop["description"] = spec.description
+        if spec.enum:
+            prop["enum"] = list(spec.enum)
+        if spec.pattern:
+            prop["pattern"] = spec.pattern
+        if spec.default is not None:
+            prop["default"] = spec.default
+        properties[key] = prop
+
+    description = contract.description.strip()
+    if contract.instructions.strip():
+        doc = contract.instructions.strip()[:MAX_TOOL_INSTRUCTIONS_CHARS]
+        description = f"{description}\n\n## Skill instructions (skill.md)\n{doc}"
+
+    # Deliberately do NOT mark fields as JSON-schema required: the model must be
+    # able to omit unknown values so the agent can ask the user for them. The
+    # deterministic contract validation enforces required fields before execution.
+    return {
+        "type": "function",
+        "function": {
+            "name": contract.name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+            },
+        },
+    }
+
+
+def builtin_tool_schemas() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": ANSWER_QUESTION_TOOL,
+                "description": (
+                    "Answer the user's question about the project, previous "
+                    "results, artifacts, parameters or data using only the "
+                    "provided project memory, recent messages and results. Do "
+                    "not invent numbers or results."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "answer": {
+                            "type": "string",
+                            "description": (
+                                "Grounded answer in the same language as the user's message."
+                            ),
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": CANCEL_PENDING_TOOL,
+                "description": (
+                    "Cancel the pending analysis proposal when the user asks to "
+                    "cancel, abort, stop or give up the current analysis."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string",
+                            "description": "Optional short reason.",
+                        }
+                    },
+                },
+            },
+        },
+    ]
+
+
+def build_tool_definitions(
+    registry: SkillRegistry,
+    explicit_skill: str | None = None,
+    *,
+    query: str | None = None,
+    top_k: int | None = None,
+) -> list[dict[str, Any]]:
+    names = registry.names()
+    if query and top_k is not None and len(names) > top_k:
+        shortlisted = set(select_skills(query, registry, top_k))
+        if explicit_skill:
+            shortlisted.add(explicit_skill)
+        names = [name for name in names if name in shortlisted]
+    tools: list[dict[str, Any]] = []
+    for name in names:
+        if explicit_skill and name != explicit_skill:
+            continue
+        tools.append(skill_tool_schema(registry.get(name)))
+    tools.extend(builtin_tool_schemas())
+    return tools
+
+
+TOOL_SYSTEM_PROMPT = (
+    "You are the planning component of a conversational scientific data-analysis "
+    "agent with native tools. You have one tool per analysis skill plus "
+    "'answer_question' and 'cancel_pending_analysis'.\n"
+    "Rules:\n"
+    "- Call exactly ONE tool per turn when the user wants an analysis, asks a "
+    "question, or asks to cancel.\n"
+    "- To run or modify an analysis, call the matching skill tool. Fill ONLY "
+    "inputs/params that the user explicitly stated, attached, or that are "
+    "unambiguously referenced from previous turns/artifacts. OMIT unknown or "
+    "defaultable fields — the agent will ask the user for missing required "
+    "values, and project files/previous context are inherited automatically.\n"
+    "- Never invent file paths, thresholds or results.\n"
+    "- For inputs, use an absolute path, a filename/relative path from the "
+    "discovered project files, or 'latest:<artifact_name>' when referring to a "
+    "previous step's artifact (e.g. de_result).\n"
+    "- Follow each skill tool's description (from skill.md) for triggers, "
+    "clarification guidance and parameter meaning.\n"
+    "- For questions about the project/results, call 'answer_question' with an "
+    "answer based ONLY on project_memory, recent_messages and provided context; "
+    "never invent numbers or biological claims.\n"
+    "- If the user's request is too vague to choose a skill or key details are "
+    "missing (e.g. '我有一个表达数据，请你帮我分析一下'), call 'answer_question' "
+    "with a concise clarifying question that references the discovered project "
+    "files and lists the most relevant analysis options from the available skills. "
+    "Do not guess a skill when intent is unclear.\n"
+    "- For cancellation, call 'cancel_pending_analysis'.\n"
+    "- If a previous analysis result is referenced (e.g. enrichment/plotting of "
+    "the previous DE result), continue from that artifact.\n"
+    "- Answer in the same language as the user's message."
+)

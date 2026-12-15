@@ -1,0 +1,221 @@
+"""Local data discovery within a project's authorized data root.
+
+Files are only scanned when ``project.data_root`` exists and is inside the
+configured ``RDA_ALLOWED_DATA_ROOTS`` allow-list (fail-closed otherwise).
+Discovered files are registered in ``project_files`` and offered to the agent
+as context so it can resolve natural-language references like
+"use the counts and group files in my project folder".
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.models import Project, ProjectFile
+from app.execution.paths import path_is_allowed
+from app.skills.contract import SkillContract
+
+_TABULAR_SUFFIXES = {".csv", ".tsv", ".txt"}
+_MAX_FILES = 200
+_MAX_DEPTH = 3
+
+
+def _guess_role(name: str, suffix: str) -> str:
+    lower = name.lower()
+    if suffix == ".gmt":
+        return "gene_sets"
+    if any(token in lower for token in ("de_result", "de_result.csv", "_de.", "deg", "diff")):
+        return "de_result"
+    if any(token in lower for token in ("group", "sample", "design", "meta", "pheno")):
+        return "group"
+    if any(token in lower for token in ("count", "expr", "matrix", "tpm", "fpkm", "cpm")):
+        return "counts"
+    return "input"
+
+
+def _read_header(path: Path) -> list[str]:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return []
+    if not line:
+        return []
+    if "\t" in line:
+        sep = "\t"
+    elif ";" in line and "," not in line:
+        sep = ";"
+    else:
+        sep = ","
+    parts = line.split(sep)
+    return [p.strip().strip('"') for p in parts[:50] if p.strip()]
+
+
+def _hash_file(path: Path) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def scan_project_files(
+    project: Project, allowed_roots: list[str]
+) -> list[dict[str, Any]]:
+    data_root = project.data_root
+    if not data_root:
+        return []
+    root = Path(data_root).resolve()
+    if not root.is_dir() or not path_is_allowed(root, allowed_roots):
+        return []
+
+    results: list[dict[str, Any]] = []
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack and len(results) < _MAX_FILES:
+        directory, depth = stack.pop()
+        try:
+            children = sorted(directory.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if len(results) >= _MAX_FILES:
+                break
+            if child.name.startswith("."):
+                continue
+            if child.is_dir():
+                if depth < _MAX_DEPTH:
+                    stack.append((child, depth + 1))
+                continue
+            if not child.is_file():
+                continue
+            suffix = child.suffix.lower()
+            if suffix not in _TABULAR_SUFFIXES | {".gmt", ".rds", ".h5ad", ".xlsx"}:
+                continue
+            rel = child.relative_to(root).as_posix()
+            header = _read_header(child) if suffix in _TABULAR_SUFFIXES else []
+            results.append(
+                {
+                    "path": str(child.resolve()),
+                    "rel_path": rel,
+                    "name": child.name,
+                    "suffix": suffix,
+                    "size_bytes": child.stat().st_size,
+                    "role": _guess_role(child.name, suffix),
+                    "columns": header,
+                    "file_format": suffix.lstrip("."),
+                }
+            )
+    return results
+
+
+def discover_project_files(
+    db: Session, project: Project, allowed_roots: list[str]
+) -> list[dict[str, Any]]:
+    """Scan and persist discovered files (idempotent by path)."""
+    files = scan_project_files(project, allowed_roots)
+    existing = {
+        row.path: row
+        for row in db.execute(
+            select(ProjectFile).where(ProjectFile.project_id == project.id)
+        ).scalars()
+    }
+    for item in files:
+        row = existing.get(item["path"])
+        if row is None:
+            row = ProjectFile(
+                project_id=project.id,
+                path=item["path"],
+                rel_path=item["rel_path"],
+                size_bytes=item["size_bytes"],
+                sha256=_hash_file(Path(item["path"])),
+                file_format=item["file_format"],
+                role=item["role"],
+                read_only=True,
+            )
+            db.add(row)
+            existing[item["path"]] = row
+        else:
+            row.rel_path = item["rel_path"]
+            row.size_bytes = item["size_bytes"]
+            row.role = item["role"]
+    db.flush()
+    return files
+
+
+def _hints_for_input(contract: SkillContract, key: str) -> tuple[str, ...]:
+    if key == "group":
+        return ("group", "sample", "design", "meta", "pheno")
+    if key == "counts":
+        return ("count", "expr", "matrix", "tpm", "fpkm", "cpm")
+    if key == "de_result":
+        return ("de_result", "diff", "deg", "_de", "result")
+    if key == "gene_sets":
+        return ("pathway", "geneset", "gene_set", "hallmark", "go")
+    return (key.lower(),)
+
+
+def match_inputs_from_files(
+    contract: SkillContract, files: list[dict[str, Any]], *, key: str | None = None
+) -> dict[str, str]:
+    """Greedy deterministic input->file matching from discovered files."""
+    remaining = list(files)
+    matched: dict[str, str] = {}
+    for input_key in contract.inputs:
+        if key is not None and input_key != key:
+            continue
+        hints = _hints_for_input(contract, input_key)
+        best = None
+        best_score = -1
+        for item in remaining:
+            name = item["name"].lower()
+            rel = item["rel_path"].lower()
+            score = 0
+            if item["role"] == input_key:
+                score += 5
+            for idx, hint in enumerate(hints):
+                if hint in name:
+                    score += 3 - min(idx, 2)
+                elif hint in rel:
+                    score += max(1, 2 - min(idx, 1))
+            if input_key == "group" and name.endswith((".gmt",)):
+                score -= 10
+            if input_key == "gene_sets" and item["suffix"] == ".gmt":
+                score += 6
+            if input_key == "counts" and item["columns"] and len(item["columns"]) >= 2:
+                score += 1
+            if input_key == "de_result" and item["columns"]:
+                cols = {c.lower() for c in item["columns"]}
+                if {"gene", "logfc", "padj"} <= cols:
+                    score += 6
+            if score > best_score and score > 0:
+                best_score = score
+                best = item
+        if best is not None:
+            matched[input_key] = best["path"]
+            remaining = [item for item in remaining if item is not best]
+    return matched
+
+
+def find_mentioned_file(
+    files: list[dict[str, Any]], token: str
+) -> dict[str, Any] | None:
+    """Find a discovered file by basename/relative-path suffix match."""
+    token = token.strip().strip("'\".,;:，。；：")
+    if not token:
+        return None
+    name = Path(token).name.lower()
+    for item in files:
+        if item["name"].lower() == name:
+            return item
+    for item in files:
+        if item["rel_path"].lower().endswith(name):
+            return item
+    return None

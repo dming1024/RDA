@@ -1,0 +1,203 @@
+"""Host-side execution runner for R skills.
+
+The runner writes only *thin, deterministic I/O glue*: it resolves inputs and
+parameters, copies inputs into the task workspace, and invokes the skill's
+library entrypoint (e.g. ``run_de(inputs, params, output_dir)``). The core
+statistical analysis lives in the skill library, never in generated code.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.execution.workspace import TaskWorkspace, sha256_file
+from app.skills.contract import (
+    ArtifactInfo,
+    SkillContract,
+    SkillContractError,
+    validate_outputs,
+    validate_params,
+)
+
+
+class ExecutionError(RuntimeError):
+    """Raised for execution-level failures (timeouts, missing interpreter)."""
+
+
+@dataclass
+class RunResult:
+    skill: str
+    exit_code: int
+    stdout: str
+    stderr: str
+    params: dict[str, Any]
+    inputs: dict[str, str]
+    input_hashes: dict[str, str]
+    artifacts: list[ArtifactInfo]
+    workspace: Path
+    script_path: Path
+    duration_s: float
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0
+
+
+def _r_str(value: str) -> str:
+    # JSON string literals are valid R string literals for our controlled paths.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _glue_source(contract: SkillContract) -> str:
+    return (
+        "# RDA executor glue (auto-generated, deterministic).\n"
+        "# Core analysis is implemented in the skill library entrypoint below.\n"
+        'workspace <- Sys.getenv("RDA_WORKSPACE")\n'
+        'skill_dir <- Sys.getenv("RDA_SKILL_DIR")\n'
+        'spec <- jsonlite::fromJSON(file.path(workspace, "scripts", "run_spec.json"),\n'
+        "                           simplifyVector = FALSE)\n"
+        'output_dir <- file.path(workspace, "outputs")\n'
+        "dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)\n"
+        f"source(file.path(skill_dir, {_r_str(contract.entrypoint.file)}))\n"
+        f"fn <- get({_r_str(contract.entrypoint.call)})\n"
+        "res <- fn(inputs = spec$inputs, params = spec$params, output_dir = output_dir)\n"
+        f'cat("\\n[RDA] skill completed: " , {_r_str(contract.name)}, "\\n")\n'
+    )
+
+
+def _resolve_inputs(
+    contract: SkillContract,
+    inputs: dict[str, Path],
+    workspace: TaskWorkspace,
+) -> tuple[dict[str, str], dict[str, str]]:
+    unknown = set(inputs) - set(contract.inputs)
+    if unknown:
+        raise SkillContractError(f"unknown input(s): {sorted(unknown)}")
+    missing = [key for key, spec in contract.inputs.items()
+               if spec.required and key not in inputs]
+    if missing:
+        raise SkillContractError(f"missing required input(s): {missing}")
+
+    resolved: dict[str, str] = {}
+    hashes: dict[str, str] = {}
+    for key, src in inputs.items():
+        src = Path(src)
+        if not src.is_file():
+            raise SkillContractError(f"input {key!r} file not found: {src}")
+        dest_name = f"{key}{src.suffix}"
+        dest = workspace.inputs / dest_name
+        shutil.copyfile(src, dest)
+        resolved[key] = (workspace.inputs / dest_name).relative_to(workspace.root).as_posix()
+        hashes[key] = sha256_file(dest)
+    return resolved, hashes
+
+
+def run_skill(
+    contract: SkillContract,
+    *,
+    inputs: dict[str, Path],
+    params: dict[str, Any],
+    workspace: TaskWorkspace,
+    rscript: str = "Rscript",
+    timeout: float = 600.0,
+) -> RunResult:
+    if contract.language != "r":
+        raise SkillContractError(
+            f"this runner executes R skills only; {contract.name!r} is {contract.language!r}"
+        )
+
+    resolved_params = validate_params(contract, params)
+    resolved_inputs, input_hashes = _resolve_inputs(contract, inputs, workspace)
+
+    spec_path = workspace.scripts / "run_spec.json"
+    spec_path.write_text(
+        json.dumps({"inputs": resolved_inputs, "params": resolved_params},
+                   ensure_ascii=False, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    script_path = workspace.scripts / "run.R"
+    script_path.write_text(_glue_source(contract), encoding="utf-8")
+
+    env = {
+        **_base_env(),
+        "RDA_WORKSPACE": str(workspace.root.resolve()),
+        "RDA_SKILL_DIR": str(contract.dir.resolve()),
+    }
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [rscript, str(script_path)],
+            cwd=workspace.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise ExecutionError(f"R interpreter not found: {rscript}") from exc
+    except subprocess.TimeoutExpired as exc:
+        _write_log(workspace, contract, "", f"timed out after {timeout}s", None)
+        raise ExecutionError(
+            f"skill {contract.name!r} timed out after {timeout}s"
+        ) from exc
+    duration = time.monotonic() - started
+    _write_log(workspace, contract, proc.stdout, proc.stderr, proc.returncode)
+
+    artifacts: list[ArtifactInfo] = []
+    if proc.returncode == 0:
+        artifacts = validate_outputs(contract, workspace.root)
+
+    return RunResult(
+        skill=contract.name,
+        exit_code=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        params=resolved_params,
+        inputs=resolved_inputs,
+        input_hashes=input_hashes,
+        artifacts=artifacts,
+        workspace=workspace.root,
+        script_path=script_path,
+        duration_s=duration,
+    )
+
+
+def _base_env() -> dict[str, str]:
+    import os
+
+    env = dict(os.environ)
+    # Deterministic, warning-free locale for reproducible R output.
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
+def _write_log(
+    workspace: TaskWorkspace,
+    contract: SkillContract,
+    stdout: str,
+    stderr: str,
+    exit_code: int | None,
+) -> None:
+    lines = [
+        f"# skill: {contract.name} {contract.version}",
+        f"# entrypoint: {contract.entrypoint.file}:{contract.entrypoint.call}",
+        f"# exit_code: {exit_code}",
+        "## stdout",
+        stdout.rstrip("\n"),
+        "## stderr",
+        stderr.rstrip("\n"),
+        "",
+    ]
+    (workspace.logs / "run.log").write_text("\n".join(lines), encoding="utf-8")

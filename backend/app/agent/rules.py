@@ -1,0 +1,403 @@
+"""Deterministic rules for project-level intent, skill routing and extraction.
+
+Used when no LLM is configured and as the safe fallback whenever an LLM call
+fails or returns malformed JSON. Every extracted value is validated against
+the selected skill contract before it is returned.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.agent.extract import FieldPatch
+from app.execution.discovery import find_mentioned_file
+from app.skills.contract import SkillContract, SkillContractError, check_param_value
+from app.skills.registry import SkillRegistry
+
+SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "enrichment_analysis": (
+        "富集", "enrichment", "enrich", "pathway", "通路", "基因集", "gmt", "go分析", "ora",
+    ),
+    "visualize_de": (
+        "可视化", "画图", "画个图", "绘图", "plot", "visualize", "visualise",
+        "条形图", "top基因", "top 基因", "排名图", "画一下", "展示",
+    ),
+    "explore_data": (
+        "质控", "qc", "探索", "概览", "overview", "pca", "数据质量", "检查数据",
+        "explore", "数据分布",
+    ),
+    "differential_expression": (
+        "差异", "differential", "edger", "deseq2", "limma", "deg", "表达差异",
+        "比较", "对比", "compare", "contrast", "fold change",
+    ),
+}
+
+_QUESTION_MARKERS = (
+    "为什么", "是什么", "什么", "怎么读", "怎么解释", "解读", "解释", "有哪些",
+    "哪些", "多少", "几个", "在哪里", "在哪", "是否", "有没有", "总结", "概括",
+    "?", "？", "explain", "interpret", "what ", "why ", "how many", "which ",
+    "show me the summary", "summarize", "summarise",
+)
+_RUN_VERBS = (
+    "做", "跑", "运行", "分析", "重新", "再跑", "再跑一次", "生成", "画", "绘制",
+    "计算", "执行", "开始", "换成", "改成", "改为", "重跑", "run", "perform",
+    "redo", "rerun", "plot", "visualize", "calculate", "enrich", "explore",
+    "compare", "use ",
+)
+_MODIFY_MARKERS = (
+    "改成", "改为", "换成", "换用", "重跑", "重新跑", "再跑", "调整", "修改",
+    "change", "rerun", "switch", "use ", "set ", "改为使用", "用limma", "用 limma",
+    "用edger", "用 edger", "用deseq2", "用 deseq2",
+)
+_AFFIRMATIVE = {
+    "yes", "ok", "okay", "run", "confirm", "go", "好", "好的", "确认", "运行",
+    "可以", "是", "执行", "开始", "确认运行",
+}
+_PUNCT = " \t\r\n.!?。！？、，,;；:：\"'“”‘’"
+
+_CONTRAST_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_.-]*)\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.-]*)\b",
+    re.IGNORECASE,
+)
+_CN_CONTRAST_RE = re.compile(
+    r"(?:比较|对比)\s*([A-Za-z][A-Za-z0-9_.-]*)\s*(?:和|与|跟)\s*([A-Za-z][A-Za-z0-9_.-]*)"
+)
+_ABS_PATH_RE = re.compile(r"(?<![\w.])/(?:[^\s,;'\"()，。、；：！？]+)")
+_REL_FILE_RE = re.compile(
+    r"(?<![\w/:])([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt))\b",
+    re.IGNORECASE,
+)
+_METHODS = ("edger", "deseq2", "limma")
+_EXPRESSION_TYPES = ("counts", "tpm", "fpkm", "logcpm")
+_NUMERIC_PATTERNS: dict[str, list[str]] = {
+    "padj_cutoff": [
+        r"(?:padj|fdr|q[-_ ]?value|校正\s*p\s*值?|校正后\s*p)[^0-9]{0,16}?(?:<|<=|=|＜|小于|低于|的)?\s*(0?\.\d+)",
+        r"(?:padj|fdr)\s*(?:cutoff|阈值)\s*(?:=|为|改成|改为|设为)?\s*(0?\.\d+)",
+    ],
+    "lfc_cutoff": [
+        r"(?:logfc|lfc|log2\s*fold|倍数)[^0-9]{0,16}?(?:>|>=|=|大于|超过|的)?\s*(\d+(?:\.\d+)?)",
+        r"(?:lfc)\s*(?:cutoff|阈值)\s*(?:=|为|改成|改为|设为)?\s*(\d+(?:\.\d+)?)",
+    ],
+    "min_count": [
+        r"(?:min_count|最小计数|最低计数)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+    ],
+    "top_n": [
+        r"(?:top[\s_-]*n|top|前)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+    ],
+    "top_variable_genes": [
+        r"(?:top_variable_genes|高变基因数|最高变基因数|可变基因数)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+    ],
+    "n_clusters": [
+        r"(?:n_clusters|聚成|分为|聚类数|簇数)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+    ],
+    "min_gene_set_size": [
+        r"(?:min_gene_set_size|最小基因集)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+    ],
+    "max_gene_set_size": [
+        r"(?:max_gene_set_size|最大基因集)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+    ],
+}
+
+
+@dataclass
+class ProjectExtraction:
+    intent: str = "unclear"
+    skill: str | None = None
+    inputs: list[FieldPatch] = field(default_factory=list)
+    params: list[FieldPatch] = field(default_factory=list)
+    answer: str | None = None
+    degraded: bool = True
+    note: str | None = None
+    llm_intent: bool = False
+
+
+def strip_fence(text: str) -> str:
+    stripped = (text or "").strip()
+    if stripped.startswith("```"):
+        newline = stripped.find("\n")
+        if newline != -1:
+            stripped = stripped[newline + 1:]
+        if stripped.rstrip().endswith("```"):
+            stripped = stripped.rstrip()[:-3]
+    return stripped.strip()
+
+
+def is_affirmative(text: str | None) -> bool:
+    if not text:
+        return False
+    return text.strip().lower().strip(_PUNCT) in _AFFIRMATIVE
+
+
+def _contains_any(text_lower: str, needles: tuple[str, ...]) -> bool:
+    return any(n in text_lower for n in needles)
+
+
+def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
+    text = (content or "").lower()
+    preferred = list(SKILL_KEYWORDS)
+    ordered = [name for name in preferred if name in registry]
+    ordered += [name for name in registry.names() if name not in ordered]
+    best: tuple[int, int, str] | None = None
+    for order_idx, skill_name in enumerate(ordered):
+        contract = registry.get(skill_name)
+        keywords = contract.triggers or SKILL_KEYWORDS.get(skill_name, ())
+        hit_len = max(
+            (len(k) for k in keywords if k and k.lower() in text),
+            default=0,
+        )
+        if hit_len <= 0:
+            continue
+        # Prefer the most specific (longest) trigger; ties keep historical order.
+        candidate = (hit_len, -order_idx, skill_name)
+        if best is None or candidate > best:
+            best = candidate
+    if best is not None:
+        return best[2]
+    # Word-boundary check for English "de".
+    if "differential_expression" in registry and re.search(r"\bde\b", text):
+        return "differential_expression"
+    return None
+
+
+def has_question_marker(content: str | None) -> bool:
+    text = (content or "").lower()
+    return _contains_any(text, _QUESTION_MARKERS)
+
+
+_RUN_VERB_NOUN_RE = re.compile(r"分析(?:结果|报告|表|里|中|情况|摘要|的)")
+
+
+def has_run_verb(content: str | None) -> bool:
+    text = _RUN_VERB_NOUN_RE.sub(" ", (content or "").lower())
+    return _contains_any(text, _RUN_VERBS)
+
+
+def has_modify_marker(content: str | None) -> bool:
+    text = (content or "").lower()
+    return _contains_any(text, _MODIFY_MARKERS)
+
+
+def classify_intent(
+    content: str | None,
+    *,
+    registry: SkillRegistry,
+    pending: dict[str, Any] | None,
+    last_skill: str | None,
+) -> tuple[str, str | None]:
+    text = content or ""
+    requested = detect_skill(text, registry)
+    question = has_question_marker(text)
+    run_verb = has_run_verb(text)
+    modify = has_modify_marker(text)
+
+    if question and not run_verb and not modify:
+        return "question", pending["skill"] if pending else None
+    if requested is not None:
+        if modify and last_skill and last_skill == requested:
+            return "modify_analysis", requested
+        if pending and pending.get("skill") == requested and modify:
+            return "modify_analysis", requested
+        return "run_analysis", requested
+    if modify and (pending or last_skill):
+        skill = pending["skill"] if pending else last_skill
+        return "modify_analysis", skill
+    if pending:
+        return "modify_analysis", pending["skill"]
+    if question:
+        return "question", None
+    return "unclear", None
+
+
+def _match_input_key(
+    contract: SkillContract, path: Path, role_hint: str | None = None
+) -> str | None:
+    name = path.name.lower()
+    if role_hint and role_hint in contract.inputs:
+        return role_hint
+    if path.suffix.lower() == ".gmt" and "gene_sets" in contract.inputs:
+        return "gene_sets"
+    hints = {
+        "group": ("group", "sample", "design", "meta", "pheno"),
+        "counts": ("count", "expr", "matrix", "tpm", "fpkm", "cpm"),
+        "de_result": ("de_result", "diff", "deg", "_de", "result"),
+        "gene_sets": ("pathway", "geneset", "gene_set", "hallmark", "go"),
+    }
+    for key in contract.inputs:
+        if key not in hints:
+            continue
+        for hint in hints[key]:
+            if hint in name:
+                return key
+    for key in contract.inputs:
+        if key.lower() in name:
+            return key
+    return None
+
+
+def _add_param(
+    contract: SkillContract,
+    patches: dict[str, FieldPatch],
+    notes: list[str],
+    key: str,
+    value: Any,
+    evidence: str,
+) -> None:
+    spec = contract.params.get(key)
+    if spec is None:
+        return
+    try:
+        check_param_value(spec, value)
+    except SkillContractError:
+        notes.append(f"ignored {key} candidate {value!r}")
+        return
+    if key in patches:
+        return
+    patches[key] = FieldPatch(key, value, "user_confirmed", "rule", evidence)
+
+
+def rule_extract_project(
+    content: str | None,
+    contract: SkillContract,
+    files: list[dict[str, Any]] | None = None,
+) -> tuple[list[FieldPatch], list[FieldPatch], list[str]]:
+    text = content or ""
+    files = files or []
+    notes: list[str] = []
+    inputs: dict[str, FieldPatch] = {}
+    params: dict[str, FieldPatch] = {}
+
+    # --- inputs from absolute paths -------------------------------------
+    for raw in _ABS_PATH_RE.findall(text):
+        raw = raw.rstrip(".,;:)]}")
+        path = Path(raw)
+        if path.suffix.lower() not in {".csv", ".tsv", ".txt", ".gmt"}:
+            continue
+        if not path.is_file():
+            continue
+        found = find_mentioned_file(files, raw)
+        role = found["role"] if found else None
+        key = _match_input_key(contract, path, role)
+        if key is not None and key not in inputs:
+            inputs[key] = FieldPatch(
+                key, str(path.resolve()), "user_confirmed", "rule", raw
+            )
+
+    # --- inputs from filenames mentioned in the project files -----------
+    for token in _REL_FILE_RE.findall(text):
+        if token.startswith("/"):
+            continue
+        found = find_mentioned_file(files, token)
+        if found is None:
+            continue
+        path = Path(found["path"])
+        key = _match_input_key(contract, path, found.get("role"))
+        if key is not None and key not in inputs:
+            inputs[key] = FieldPatch(
+                key, str(path.resolve()), "user_confirmed", "rule", found["rel_path"]
+            )
+
+    # --- contrast --------------------------------------------------------
+    if "contrast" in contract.params:
+        match = _CONTRAST_RE.search(text)
+        if match:
+            value = f"{match.group(1)}_vs_{match.group(2).rstrip('.')}"
+            _add_param(contract, params, notes, "contrast", value, match.group(0))
+        else:
+            cn_match = _CN_CONTRAST_RE.search(text)
+            if cn_match:
+                value = f"{cn_match.group(1)}_vs_{cn_match.group(2)}"
+                _add_param(contract, params, notes, "contrast", value, cn_match.group(0))
+
+    lowered = text.lower()
+    if "method" in contract.params:
+        for method in _METHODS:
+            if re.search(rf"(?<![A-Za-z0-9_]){method}(?![A-Za-z0-9_])", lowered):
+                _add_param(contract, params, notes, "method", method, method)
+                break
+    if "expression_type" in contract.params:
+        default = contract.params["expression_type"].default
+        for etype in _EXPRESSION_TYPES:
+            if etype == default:
+                continue
+            if re.search(rf"\b{etype}\b", lowered):
+                _add_param(contract, params, notes, "expression_type", etype, etype)
+                break
+    if "inference_type" in contract.params:
+        for itype in ("confirmatory", "exploratory"):
+            if re.search(rf"\b{itype}\b", lowered):
+                _add_param(contract, params, notes, "inference_type", itype, itype)
+                break
+    if "direction" in contract.params:
+        if re.search(r"(上调|up[- ]?regulated|\bup\b|只.*上调)", lowered):
+            _add_param(contract, params, notes, "direction", "up", "up")
+        elif re.search(r"(下调|down[- ]?regulated|\bdown\b|只.*下调)", lowered):
+            _add_param(contract, params, notes, "direction", "down", "down")
+        elif re.search(r"(全部|所有|\ball\b|上下调)", lowered):
+            _add_param(contract, params, notes, "direction", "all", "all")
+
+    # --- numeric params --------------------------------------------------
+    for key, patterns in _NUMERIC_PATTERNS.items():
+        if key not in contract.params or key in params:
+            continue
+        spec = contract.params[key]
+        for pattern in patterns:
+            m = re.search(pattern, lowered)
+            if not m:
+                continue
+            raw_val = m.group(1)
+            try:
+                value: Any = int(raw_val) if spec.type == "integer" else float(raw_val)
+            except ValueError:
+                continue
+            _add_param(contract, params, notes, key, value, m.group(0))
+            break
+
+    return list(inputs.values()), list(params.values()), notes
+
+
+def rule_project_extraction(
+    content: str | None,
+    *,
+    registry: SkillRegistry,
+    pending: dict[str, Any] | None,
+    last_skill: str | None,
+    files: list[dict[str, Any]] | None,
+    explicit_skill: str | None = None,
+) -> ProjectExtraction:
+    intent, skill = classify_intent(
+        content, registry=registry, pending=pending, last_skill=last_skill
+    )
+    if explicit_skill and explicit_skill in registry:
+        skill = explicit_skill
+        intent = "run_analysis" if not pending else "modify_analysis"
+
+    notes: list[str] = []
+    if intent == "question" and explicit_skill is None and not pending:
+        return ProjectExtraction(intent=intent, skill=None, note=None)
+
+    if skill is None and explicit_skill is None:
+        # If the user supplied data files without naming a skill, default to
+        # differential expression when that skill exists.
+        if "differential_expression" in registry and (
+            re.search(r"\.(csv|tsv|txt)\b", (content or "").lower())
+        ):
+            skill = "differential_expression"
+            intent = "run_analysis"
+        else:
+            return ProjectExtraction(intent=intent, skill=None)
+
+    contract = registry.get(skill)
+    input_patches, param_patches, extract_notes = rule_extract_project(
+        content, contract, files
+    )
+    notes.extend(extract_notes)
+    return ProjectExtraction(
+        intent=intent,
+        skill=skill,
+        inputs=input_patches,
+        params=param_patches,
+        note="; ".join(notes) if notes else None,
+    )

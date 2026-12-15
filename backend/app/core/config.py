@@ -9,11 +9,13 @@ class Settings(BaseSettings):
     env: str = "dev"
     database_url: str = "sqlite:///./data/rda.db"
     data_dir: str = "./data"
+    skills_dir: str = "./skills"
     allowed_data_roots: str = ""  # colon-separated; empty = deny all
     llm_provider: str = "disabled"  # ollama | openai | disabled
     llm_base_url: str = ""
     llm_model: str = ""
     llm_api_key: str = ""
+    llm_timeout_sec: float = 60.0
     log_level: str = "INFO"
     api_host: str = "127.0.0.1"
     api_port: int = 8000

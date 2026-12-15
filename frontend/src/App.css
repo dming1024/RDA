@@ -1,14 +1,70 @@
 * { box-sizing: border-box; }
-body { margin: 0; font-family: system-ui, sans-serif; color: #1a1a1a; }
+body { margin: 0; font-family: system-ui, sans-serif; color: #1a1a1a; background: #fafafa; }
+button, input, textarea, select { font: inherit; }
+input, textarea, select {
+  border: 1px solid #d6d6d6;
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: #fff;
+}
+button {
+  border: 1px solid #2a5db0;
+  background: #2a5db0;
+  color: #fff;
+  border-radius: 6px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.secondary { background: #fff; color: #333; border-color: #c9c9c9; }
+button.link {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: #1a1a1a;
+  border: 1px solid transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+}
+button.link.active { background: #e9f0fb; border-color: #b8ccf0; }
 .workspace { display: flex; flex-direction: column; height: 100vh; }
-.topbar { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid #e2e2e2; }
+.topbar { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid #e2e2e2; background: #fff; }
 .brand { font-weight: 600; margin-right: auto; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: #ccc; }
 .dot.ok { background: #2a9d48; }
 .dot.err { background: #c0392b; }
 .dot.wait { background: #d9a400; }
 .status { font-size: 13px; color: #555; }
-.panels { display: grid; grid-template-columns: 240px 1fr 300px; flex: 1; min-height: 0; }
-.panel { padding: 16px; border-right: 1px solid #eee; overflow: auto; }
+.panels { display: grid; grid-template-columns: 260px 1fr 340px; flex: 1; min-height: 0; }
+.panel { padding: 16px; border-right: 1px solid #eee; overflow: auto; background: #fff; }
 .panel.right { border-right: none; border-left: 1px solid #eee; }
+.panel.center { display: flex; flex-direction: column; min-height: 0; background: #fafafa; }
 .muted { color: #888; font-size: 13px; }
+.stack { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.list { list-style: none; padding: 0; margin: 0 0 14px; display: flex; flex-direction: column; gap: 4px; }
+.list.small li { font-size: 12px; padding: 4px 0; border-bottom: 1px solid #f0f0f0; display: flex; flex-direction: column; gap: 2px; }
+.list li small { color: #777; font-size: 11px; word-break: break-all; }
+.list a { color: #2a5db0; }
+h3 { margin: 0 0 10px; }
+h4 { margin: 14px 0 6px; font-size: 13px; color: #444; }
+.messages { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+.message { border-radius: 10px; padding: 8px 12px; max-width: 90%; white-space: pre-wrap; }
+.message .meta { font-size: 11px; color: #777; margin-bottom: 4px; }
+.message .content { font-size: 14px; line-height: 1.45; }
+.message.user { align-self: flex-end; background: #e9f0fb; }
+.message.agent { align-self: flex-start; background: #fff; border: 1px solid #e5e5e5; }
+.message.tool, .message.system { align-self: flex-start; background: #f1f1f1; }
+.proposal { border: 1px solid #e0b84a; background: #fff9e6; border-radius: 10px; padding: 10px 12px; }
+.proposal-title { font-weight: 600; margin-bottom: 6px; }
+.proposal pre { margin: 0 0 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; }
+.row { display: flex; gap: 8px; align-items: flex-start; }
+.grow { flex: 1; }
+.composer { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; border-top: 1px solid #e5e5e5; padding-top: 10px; background: #fafafa; }
+.composer textarea { flex: 1; resize: vertical; }
+.error { color: #b02a2a; background: #fdecec; border: 1px solid #f3b6b6; padding: 8px 10px; border-radius: 6px; margin-top: 8px; font-size: 13px; white-space: pre-wrap; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.badges span { background: #eef2f8; border-radius: 4px; padding: 2px 6px; font-size: 11px; }
+.badges span.warn { background: #fff2cc; color: #8a6100; }
+.note { font-size: 11px; color: #666; background: #f5f5f5; padding: 6px 8px; border-radius: 6px; word-break: break-all; }
