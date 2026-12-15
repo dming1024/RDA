@@ -109,6 +109,7 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
     invalid: DataRootCandidate | None = None
     for match in _PATH_TOKEN_RE.finditer(text):
         raw = match.group(0).strip().rstrip(".,;:)]}>，。；：！？）】")
+        raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
         if not raw or "://" in raw:
             continue
         try:
@@ -117,7 +118,14 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
         except (OSError, RuntimeError, ValueError):
             continue
         if path.is_file():
-            # Existing file paths are input files, not the data directory.
+            # A user-supplied data file path implies its containing directory
+            # is the data storage directory (e.g. an existing DE result table).
+            if path.suffix.lower() in _DATA_FILE_SUFFIXES:
+                return DataRootCandidate(
+                    raw=raw,
+                    resolved=str(path.parent.resolve()),
+                    is_dir=True,
+                )
             continue
         if path.is_dir():
             return DataRootCandidate(raw=raw, resolved=resolved, is_dir=True)
@@ -636,9 +644,13 @@ def _execute_task(
     if not outcome.result.ok:
         task.state = "failed"
         stderr_tail = (outcome.result.stderr or "").strip()[-500:]
+        stdout_tail = (outcome.result.stdout or "").strip()[-500:]
+        detail = stderr_tail or stdout_tail
+        log_path = outcome.workspace / "logs" / "run.log"
         content = (
             f"执行失败（exit_code={outcome.result.exit_code}）。"
-            + (f"错误信息：{stderr_tail}" if stderr_tail else "请检查输入或参数后重试。")
+            + (f"错误信息：{detail}" if detail else "请检查输入或参数后重试。")
+            + f" 日志：{log_path}"
         )
         assistant = add_project_message(
             db,

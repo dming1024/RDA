@@ -115,7 +115,9 @@ def run_skill(
     resolved_params = validate_params(contract, params)
     resolved_inputs, input_hashes = _resolve_inputs(contract, inputs, workspace)
 
-    spec_path = workspace.scripts / "run_spec.json"
+    workspace_root = workspace.root.resolve()
+    scripts_dir = workspace.scripts.resolve()
+    spec_path = scripts_dir / "run_spec.json"
     spec_path.write_text(
         json.dumps({"inputs": resolved_inputs, "params": resolved_params},
                    ensure_ascii=False, indent=2)
@@ -123,12 +125,12 @@ def run_skill(
         encoding="utf-8",
     )
 
-    script_path = workspace.scripts / "run.R"
+    script_path = scripts_dir / "run.R"
     script_path.write_text(_glue_source(contract), encoding="utf-8")
 
     env = {
         **_base_env(),
-        "RDA_WORKSPACE": str(workspace.root.resolve()),
+        "RDA_WORKSPACE": str(workspace_root),
         "RDA_SKILL_DIR": str(contract.dir.resolve()),
     }
 
@@ -136,7 +138,7 @@ def run_skill(
     try:
         proc = subprocess.run(
             [rscript, str(script_path)],
-            cwd=workspace.root,
+            cwd=workspace_root,
             env=env,
             capture_output=True,
             text=True,
@@ -167,7 +169,7 @@ def run_skill(
         inputs=resolved_inputs,
         input_hashes=input_hashes,
         artifacts=artifacts,
-        workspace=workspace.root,
+        workspace=workspace_root,
         script_path=script_path,
         duration_s=duration,
     )
