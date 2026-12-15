@@ -1,10 +1,31 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_PROJECT_ROOT = _BACKEND_DIR.parent
+
+
+def _env_files() -> tuple[str, ...]:
+    """Load .env from repo root or backend/, independent of cwd.
+
+    Precedence (low -> high): repo root <.env>, backend/.env, then a .env in
+    the current working directory if it is a different file. Real process
+    environment variables still take precedence over all dotenv files.
+    """
+    candidates = [_PROJECT_ROOT / ".env", _BACKEND_DIR / ".env"]
+    seen = {p.resolve() for p in candidates}
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.resolve() not in seen:
+        candidates.append(cwd_env)
+    return tuple(str(p) for p in candidates)
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="RDA_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="RDA_", env_file=_env_files(), extra="ignore"
+    )
 
     env: str = "dev"
     database_url: str = "sqlite:///./data/rda.db"

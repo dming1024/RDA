@@ -33,8 +33,9 @@ cd frontend && npm install && npm run dev   # 代理到 127.0.0.1:8000
 npm run build
 ```
 
-配置：复制 `.env.example` 为 `.env`。数据存储路径不再通过启动参数或环境变量设置，
-而是在多轮对话中由 Agent 请求并由用户确认（确认后写入 `project.data_root`）。
+配置：复制 `.env.example` 为 `.env`（推荐 `backend/.env`，也兼容仓库根目录 `.env`）。
+数据存储路径不再通过启动参数或环境变量设置，而是在多轮对话中由 Agent 请求并由用户确认
+（确认后写入 `project.data_root`）。
 
 LLM（可选，OpenAI 兼容接口或 ollama）：
 ```bash

@@ -74,8 +74,9 @@ cd /root/r_agent/RDA/backend
 cp ../.env.example .env
 ```
 
-> `.env` 由 pydantic-settings 从**当前工作目录**读取，因此建议在 `backend/` 下启动服务/CLI，
-> 或在 Shell 中直接 `export RDA_...`。环境变量优先级高于 `.env`。
+> 推荐把 `.env` 放在 `backend/.env`（也兼容放在仓库根目录 `.env`）；程序会按
+> 仓库根目录 → `backend/` → 当前工作目录的顺序自动加载，不依赖启动目录。
+> Shell 环境变量优先级高于 `.env`。配置修改后需重新启动服务/CLI 进程。
 
 ### 3.1 环境变量一览
 
