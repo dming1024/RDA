@@ -225,6 +225,18 @@ def _parse_attachments(items: Sequence[str]) -> dict[str, str]:
     return out
 
 
+def _configure_stdio() -> None:
+    """Make interactive CLI resilient to malformed terminal/paste bytes."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def run_repl(
     db: Session,
     project: Project | None,
@@ -251,6 +263,9 @@ def run_repl(
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
+        except UnicodeDecodeError:
+            print("（输入包含无效的 UTF-8 字节，请重新输入）")
+            continue
         line = line.strip()
         if not line:
             continue
@@ -334,6 +349,7 @@ def run_repl(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         prog="rda", description="R-Discovery Agent local command-line client"
     )
