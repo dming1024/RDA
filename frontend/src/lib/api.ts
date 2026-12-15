@@ -163,7 +163,6 @@ export async function listProjects(): Promise<Project[]> {
 export async function createProject(payload: {
   name: string;
   description?: string;
-  data_root?: string;
 }): Promise<Project> {
   return request<Project>("/api/v1/projects", {
     method: "POST",

@@ -13,8 +13,8 @@ from app.api.v1.schemas import (
 )
 from app.core.config import Settings, get_settings
 from app.db.base import get_db
-from app.db.models import Artifact, Task
-from app.execution.paths import PathNotAllowedError, ensure_allowed_files
+from app.db.models import Artifact, Project, Task
+from app.execution.paths import PathNotAllowedError, combined_roots, ensure_allowed_files
 from app.execution.runner import ExecutionError
 from app.execution.service import ExecutionOutcome, execute_and_record
 from app.skills.contract import SkillContractError
@@ -56,8 +56,13 @@ def execute_task(
     except SkillContractError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    project = db.get(Project, task.project_id) if task.project_id else None
+    roots = combined_roots(
+        project.data_root if project is not None else None,
+        settings.allowed_root_list(),
+    )
     try:
-        inputs = ensure_allowed_files(payload.inputs, settings.allowed_root_list())
+        inputs = ensure_allowed_files(payload.inputs, roots)
     except PathNotAllowedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 

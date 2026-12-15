@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -60,7 +61,12 @@ from app.execution.discovery import (
     find_mentioned_file,
     match_inputs_from_files,
 )
-from app.execution.paths import PathNotAllowedError, ensure_allowed_files, path_is_allowed
+from app.execution.paths import (
+    PathNotAllowedError,
+    combined_roots,
+    ensure_allowed_files,
+    path_is_allowed,
+)
 from app.execution.runner import ExecutionError
 from app.execution.service import ExecutionOutcome, execute_and_record
 from app.skills.contract import (
@@ -74,6 +80,87 @@ from app.skills.registry import SkillRegistry, discover
 VALID_ACTIONS = ("message", "confirm", "cancel")
 _CANCEL_WORDS = {"取消", "放弃", "算了", "cancel", "abort", "stop"}
 _TERMINAL_STATES = {"completed", "failed", "cancelled", "blocked"}
+
+_DATA_ROOT_QUESTION = (
+    "请提供数据存储目录的绝对路径（数据所在目录，目录中应包含 counts/group 等项目数据文件）。"
+)
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w.:/])(?:~|/)[^\s,;'\"()\[\]{}<>，。、；：！？]+"
+)
+_DATA_FILE_SUFFIXES = {".csv", ".tsv", ".txt", ".gmt", ".rds", ".h5ad", ".xlsx"}
+_DATA_ROOT_FILLER_WORDS = (
+    "我的", "数据", "存放", "存储", "目录", "路径", "文件夹", "放在", "位于",
+    "改到", "改为", "换成", "更新为", "确认", "使用", "请用", "请", "以上",
+    "好的", "在", "是", "为", "的", "吧", "呢", "了", "一下", "，", ",",
+    "。", ".", ":", "：", ";", "；", "!", "！", "?", "？", "'", '"',
+    "“", "”", "‘", "’", "(", ")", "（", "）", "[", "]", "【", "】",
+)
+
+
+@dataclass(frozen=True)
+class DataRootCandidate:
+    raw: str
+    resolved: str
+    is_dir: bool
+
+
+def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
+    text = content or ""
+    invalid: DataRootCandidate | None = None
+    for match in _PATH_TOKEN_RE.finditer(text):
+        raw = match.group(0).strip().rstrip(".,;:)]}>，。；：！？）】")
+        if not raw or "://" in raw:
+            continue
+        try:
+            path = Path(raw).expanduser()
+            resolved = str(path.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if path.is_file():
+            # Existing file paths are input files, not the data directory.
+            continue
+        if path.is_dir():
+            return DataRootCandidate(raw=raw, resolved=resolved, is_dir=True)
+        if path.suffix.lower() in _DATA_FILE_SUFFIXES:
+            continue
+        if invalid is None:
+            invalid = DataRootCandidate(raw=raw, resolved=resolved, is_dir=False)
+    return invalid
+
+
+def _is_data_root_only_message(content: str | None, raw_token: str) -> bool:
+    rest = content or ""
+    rest = rest.replace(raw_token, "")
+    changed = True
+    while changed:
+        changed = False
+        for word in _DATA_ROOT_FILLER_WORDS:
+            if word and word in rest:
+                rest = rest.replace(word, "")
+                changed = True
+    return not rest.strip(" \t\r\n.,;:!?，。；：！？'\"“”‘’()（）[]【】")
+
+
+def _has_valid_data_root(project: Project) -> bool:
+    return bool(project.data_root) and Path(project.data_root).expanduser().is_dir()
+
+
+def _activate_data_root(
+    db: Session, project: Project, resolved: str, source: str = "user_text"
+) -> str:
+    normalized = str(Path(resolved).expanduser().resolve())
+    project.data_root = normalized
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="data_root",
+        value=normalized,
+        status="user_confirmed",
+        source=source,
+        evidence=normalized,
+    )
+    db.flush()
+    return normalized
 
 
 @dataclass
@@ -450,7 +537,7 @@ def _execute_task(
     extraction_degraded: bool,
     note: str | None,
 ) -> ProjectChatResult:
-    roots = settings.allowed_root_list()
+    roots = combined_roots(project.data_root, settings.allowed_root_list())
     trusted, artifact_by_path = _trusted_artifact_map(db, project.id)
     ctx_map = get_context_map(db, task.id)
     readiness = compute_readiness(
@@ -643,6 +730,195 @@ def _execute_task(
     )
 
 
+def _resume_task_after_data_root(
+    db: Session,
+    *,
+    project: Project,
+    pending: dict[str, Any],
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    path_prefix: str,
+    note: str | None,
+) -> ProjectChatResult:
+    """Continue a pending task once the user confirms the data directory."""
+    task = db.get(Task, pending["task_id"])
+    if task is None:
+        clear_pending_proposal(db, project.id)
+        question = "待确认的任务不存在，请重新描述你的分析需求。"
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            role="agent",
+            message_type="text",
+            content=question,
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state="idle",
+            intent="run_analysis",
+            action="message",
+            skill=None,
+            task_id=None,
+            assistant=assistant,
+            question=question,
+            context=list_project_context(db, project.id),
+        )
+    contract = registry.get(pending["skill"])
+    task.state = "understanding"
+    task.analysis_type = contract.name
+    required = set(required_keys(contract))
+    notes: list[str] = [note] if note else []
+    ctx_map = get_context_map(db, task.id)
+
+    # Fill missing or stale required inputs by re-running deterministic
+    # discovery against the newly confirmed data directory.
+    for key in contract.inputs:
+        row = ctx_map.get(key)
+        value = (row.value_json or {}).get("value") if row is not None else None
+        valid = (
+            row is not None
+            and row.status in ("file_verified", "user_confirmed")
+            and isinstance(value, str)
+            and Path(value).is_file()
+            and path_is_allowed(value, roots)
+        )
+        if valid:
+            continue
+        matched = match_inputs_from_files(contract, files, key=key)
+        if key not in matched:
+            continue
+        found = find_mentioned_file(files, matched[key])
+        ctx_map[key] = upsert_field(
+            db,
+            task_id=task.id,
+            key=key,
+            value=matched[key],
+            status="user_confirmed",
+            source="discovery",
+            evidence=found["rel_path"] if found else matched[key],
+            is_required=key in required,
+        )
+        notes.append(
+            f"auto-discovered input {key}: "
+            f"{(found['rel_path'] if found else matched[key])}"
+        )
+
+    # Inherit known parameters from durable project memory.
+    memory_ctx = {row.field_key: row for row in list_project_context(db, project.id)}
+    for key, spec in contract.params.items():
+        if key in ctx_map:
+            continue
+        mem_row = memory_ctx.get(f"param:{key}")
+        if mem_row is None:
+            continue
+        value = (mem_row.value_json or {}).get("value")
+        if value is None or not _param_ok(spec, value):
+            continue
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=key,
+            value=value,
+            status="user_confirmed",
+            source="project_context",
+            evidence="inherited from project context",
+            is_required=key in required,
+        )
+
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    ctx_map = get_context_map(db, task.id)
+    readiness = compute_readiness(contract, ctx_map, roots, trusted_paths=trusted)
+    note_text = _join_notes(*notes)
+
+    if readiness.ready:
+        proposal = build_proposal(contract, readiness)
+        task.state = "awaiting_execution_approval"
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_task_id",
+            value=task.id,
+            status="user_confirmed",
+            source="agent",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_skill",
+            value=contract.name,
+            status="user_confirmed",
+            source="agent",
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="approval_request",
+            content=path_prefix + _proposal_text(proposal, contract.description),
+            payload={"proposal": proposal},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent="run_analysis",
+            action="message",
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            proposal=proposal,
+            context=list_project_context(db, project.id),
+            note=note_text,
+        )
+
+    task.state = "interview"
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="pending_task_id",
+        value=task.id,
+        status="user_confirmed",
+        source="agent",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="pending_skill",
+        value=contract.name,
+        status="user_confirmed",
+        source="agent",
+    )
+    from app.agent.interview import next_question
+
+    question = path_prefix + next_question(contract, readiness)
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        role="agent",
+        message_type="question",
+        content=question,
+        payload={"missing_fields": readiness.missing},
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state=task.state,
+        intent="run_analysis",
+        action="message",
+        skill=contract.name,
+        task_id=task.id,
+        assistant=assistant,
+        missing_fields=readiness.missing,
+        question=question,
+        context=list_project_context(db, project.id),
+        note=note_text,
+    )
+
+
 def _handle_question(
     db: Session,
     project: Project,
@@ -701,7 +977,7 @@ def handle_project_chat(
         raise ValueError(f"invalid action {action!r}")
 
     registry = discover(settings.skills_dir)
-    roots = settings.allowed_root_list()
+    roots = combined_roots(project.data_root, settings.allowed_root_list())
     files = discover_project_files(db, project, roots)
     artifacts = artifact_catalog(db, project.id)
     memory = memory_snapshot(db, project.id)
@@ -752,6 +1028,114 @@ def handle_project_chat(
             context=list_project_context(db, project.id),
             degraded=False,
         )
+
+    # --- conversational data-directory confirmation ---------------------
+    data_root_candidate = (
+        _find_data_root_candidate(content)
+        if action == "message" and content and not attachments
+        else None
+    )
+    if data_root_candidate is not None:
+        path_only = _is_data_root_only_message(content, data_root_candidate.raw)
+        if data_root_candidate.is_dir:
+            resolved = _activate_data_root(
+                db, project, data_root_candidate.resolved, source="user_text"
+            )
+            roots = combined_roots(project.data_root, settings.allowed_root_list())
+            files = discover_project_files(db, project, roots)
+            memory = memory_snapshot(db, project.id)
+            memory_ctx = {
+                row.field_key: row for row in list_project_context(db, project.id)
+            }
+            path_prefix = f"已确认数据存储路径：{resolved}。\n"
+            path_note = f"confirmed data_root: {resolved}"
+            if path_only:
+                if pending is not None:
+                    return _resume_task_after_data_root(
+                        db,
+                        project=project,
+                        pending=pending,
+                        registry=registry,
+                        files=files,
+                        roots=roots,
+                        path_prefix=path_prefix,
+                        note=path_note,
+                    )
+                file_names = [f["name"] for f in files]
+                if file_names:
+                    files_text = "发现数据文件：" + "、".join(file_names[:10]) + "。"
+                else:
+                    files_text = (
+                        "目录中暂未发现支持的数据文件"
+                        "（.csv/.tsv/.txt/.gmt/.rds/.h5ad/.xlsx）。"
+                    )
+                reply = (
+                    path_prefix
+                    + files_text
+                    + "请告诉我你想执行的分析（例如“比较 treated 和 control 做差异分析”）。"
+                )
+                assistant = add_project_message(
+                    db,
+                    project_id=project.id,
+                    role="agent",
+                    message_type="text",
+                    content=reply,
+                    payload={
+                        "intent": "set_data_root",
+                        "data_root": resolved,
+                        "files": file_names,
+                    },
+                )
+                db.commit()
+                return ProjectChatResult(
+                    project_id=project.id,
+                    state="idle",
+                    intent="set_data_root",
+                    action="message",
+                    skill=None,
+                    task_id=None,
+                    assistant=assistant,
+                    question=reply,
+                    context=list_project_context(db, project.id),
+                    note=path_note,
+                )
+            # Otherwise the message contains both a data directory and an
+            # analysis request; continue planning with the refreshed files.
+        else:
+            if (not _has_valid_data_root(project) or pending is not None or path_only):
+                task_id = pending["task_id"] if pending else None
+                skill_name = pending["skill"] if pending else None
+                if task_id:
+                    task = db.get(Task, task_id)
+                    if task is not None and task.state not in _TERMINAL_STATES:
+                        task.state = "interview"
+                question = (
+                    f"数据存储路径不存在或不是目录：{data_root_candidate.resolved}。"
+                    "请提供有效的数据目录绝对路径。"
+                )
+                assistant = add_project_message(
+                    db,
+                    project_id=project.id,
+                    task_id=task_id,
+                    role="agent",
+                    message_type="question",
+                    content=question,
+                    payload={"missing_fields": ["data_root"]},
+                )
+                db.commit()
+                return ProjectChatResult(
+                    project_id=project.id,
+                    state="interview" if pending else "idle",
+                    intent="provide_data_root",
+                    action="message",
+                    skill=skill_name,
+                    task_id=task_id,
+                    assistant=assistant,
+                    missing_fields=["data_root"],
+                    question=question,
+                    context=list_project_context(db, project.id),
+                    note=f"invalid data_root candidate: {data_root_candidate.resolved}",
+                )
 
     wants_confirm = action == "confirm" or (
         action == "message"
@@ -808,6 +1192,48 @@ def handle_project_chat(
         readiness = compute_readiness(
             contract, ctx_map, roots, trusted_paths=trusted
         )
+        if not _has_valid_data_root(project) and not readiness.ready:
+            task.state = "interview"
+            upsert_project_field(
+                db,
+                project_id=project.id,
+                key="pending_task_id",
+                value=task.id,
+                status="user_confirmed",
+                source="agent",
+            )
+            upsert_project_field(
+                db,
+                project_id=project.id,
+                key="pending_skill",
+                value=contract.name,
+                status="user_confirmed",
+                source="agent",
+            )
+            question = _DATA_ROOT_QUESTION
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=task.id,
+                role="agent",
+                message_type="question",
+                content=question,
+                payload={"missing_fields": ["data_root"]},
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state="interview",
+                intent="confirm",
+                action=action,
+                skill=contract.name,
+                task_id=task.id,
+                assistant=assistant,
+                missing_fields=["data_root"],
+                question=question,
+                context=list_project_context(db, project.id),
+                degraded=False,
+            )
         # Allow "yes" to confirm the first inferred required field.
         if (
             not readiness.ready
@@ -906,6 +1332,27 @@ def handle_project_chat(
             last_skill=memory.get("last_skill"),
             explicit_skill=explicit_skill,
         )
+        if (
+            not _has_valid_data_root(project)
+            and not attachments
+            and extraction.skill is None
+            and extraction.intent != "cancel"
+        ):
+            rule_extraction = rule_project_extraction(
+                content,
+                registry=registry,
+                pending=pending,
+                last_skill=memory.get("last_skill"),
+                files=files,
+                explicit_skill=explicit_skill,
+            )
+            if rule_extraction.skill is not None:
+                rule_extraction.degraded = extraction.degraded
+                rule_extraction.note = _join_notes(
+                    extraction.note,
+                    "no data directory confirmed yet; used deterministic skill detection",
+                )
+                extraction = rule_extraction
 
     if extraction.intent == "cancel":
         _cancel_pending(db, project.id, pending)
@@ -942,6 +1389,34 @@ def handle_project_chat(
         )
 
     if extraction.skill is None or extraction.skill not in registry:
+        if not _has_valid_data_root(project) and extraction.intent != "question":
+            question = _DATA_ROOT_QUESTION
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=pending["task_id"] if pending else None,
+                role="agent",
+                message_type="question",
+                content=question,
+                payload={"missing_fields": ["data_root"]},
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state="interview" if pending else "idle",
+                intent=extraction.intent,
+                action=action,
+                skill=None,
+                task_id=pending["task_id"] if pending else None,
+                assistant=assistant,
+                missing_fields=["data_root"],
+                question=question,
+                context=list_project_context(db, project.id),
+                degraded=extraction.degraded,
+                note=_join_notes(
+                    extraction.note, "waiting for data directory confirmation"
+                ),
+            )
         descriptions = "、".join(
             f"{name}: {registry.get(name).description.split('.')[0]}"
             for name in registry.names()
@@ -992,7 +1467,9 @@ def handle_project_chat(
     if unknown_att:
         raise ValueError(f"unknown attachment key(s): {sorted(unknown_att)}")
     try:
-        attachment_paths = ensure_allowed_files(attachments, roots)
+        attachment_paths = (
+            ensure_allowed_files(attachments, roots) if attachments else {}
+        )
     except PathNotAllowedError:
         raise
     for key, path in attachment_paths.items():
@@ -1043,17 +1520,60 @@ def handle_project_chat(
         notes=notes,
         trusted=trusted,
     )
-    if not reuse:
-        _inherit_project_context(
+    _inherit_project_context(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        roots=roots,
+        files=files,
+        artifacts=artifacts,
+        memory_ctx=memory_ctx,
+        notes=notes,
+    )
+
+    if not _has_valid_data_root(project) and not attachments:
+        task.state = "interview"
+        upsert_project_field(
             db,
-            project=project,
-            task=task,
-            contract=contract,
-            roots=roots,
-            files=files,
-            artifacts=artifacts,
-            memory_ctx=memory_ctx,
-            notes=notes,
+            project_id=project.id,
+            key="pending_task_id",
+            value=task.id,
+            status="user_confirmed",
+            source="agent",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_skill",
+            value=contract.name,
+            status="user_confirmed",
+            source="agent",
+        )
+        question = _DATA_ROOT_QUESTION
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="question",
+            content=question,
+            payload={"missing_fields": ["data_root"]},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state="interview",
+            intent=extraction.intent,
+            action=action,
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            missing_fields=["data_root"],
+            question=question,
+            context=list_project_context(db, project.id),
+            degraded=extraction.degraded,
+            note=_join_notes(*notes, "waiting for data directory confirmation"),
         )
 
     trusted, _ = _trusted_artifact_map(db, project.id)

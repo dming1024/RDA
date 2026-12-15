@@ -85,7 +85,6 @@ cp ../.env.example .env
 | `RDA_DATABASE_URL` | `sqlite:///./data/rda.db` | SQLite 数据库路径 |
 | `RDA_DATA_DIR` | `./data` | 数据目录（日志、workspaces、产物） |
 | `RDA_SKILLS_DIR` | `./skills` | 技能库目录（相对启动目录） |
-| `RDA_ALLOWED_DATA_ROOTS` | 空 | 允许访问的输入数据根目录，冒号分隔；**默认空 = 拒绝全部输入路径** |
 | `RDA_LLM_PROVIDER` | `disabled` | `disabled` / `openai` / `deepseek` / `ollama` |
 | `RDA_LLM_BASE_URL` | 空 | OpenAI 兼容接口地址，如 `http://127.0.0.1:11434/v1` |
 | `RDA_LLM_MODEL` | 空 | 模型名，如 `deepseek-chat` / `qwen2.5` |
@@ -102,15 +101,10 @@ RDA_ENV=dev
 RDA_DATABASE_URL=sqlite:///./data/rda.db
 RDA_DATA_DIR=./data
 RDA_SKILLS_DIR=./skills
-RDA_ALLOWED_DATA_ROOTS=/abs/path/to/your/data
 RDA_LLM_PROVIDER=disabled
 ```
 
-多个数据目录用冒号分隔，例如：
-
-```dotenv
-RDA_ALLOWED_DATA_ROOTS=/data/project_a:/data/project_b
-```
+数据存储路径不需要在 `.env` 中配置：首次分析时 Agent 会在多轮对话中请求并确认数据目录。
 
 ### 3.3 LLM 配置（可选）
 
@@ -177,8 +171,9 @@ CLI 直接在本进程调用同一套 Agent 编排与技能引擎：
 ```bash
 cd /root/r_agent/RDA/backend
 
-# 交互模式（首次带 --data-root 会自动创建项目）
-.venv/bin/python -m app.cli --project demo --data-root /abs/data
+# 交互模式（首次自动创建项目；数据目录在对话中确认）
+.venv/bin/python -m app.cli --project demo
+# 按提示回复“帮我做差异分析”，随后提供数据存储目录的绝对路径
 
 # 列出项目
 .venv/bin/python -m app.cli --list-projects
@@ -235,7 +230,7 @@ curl http://127.0.0.1:8000/api/v1/skills
 
 ### 5.1 准备数据
 
-项目目录（`project.data_root`，必须位于 `RDA_ALLOWED_DATA_ROOTS` 内）放在系统可读路径下，
+项目数据存储路径（`project.data_root`）在对话中由用户提供并确认，放在系统可读路径下，
 RDA 会自动发现并识别角色/列名。
 
 **表达矩阵 `counts.csv`**（第一列基因 ID，其余列为样本名）：
@@ -659,7 +654,7 @@ curl -X POST $BASE/tasks/<task_id>/execute \
 ## 10. 安全边界与诚实声明
 
 - **本地单用户**：无登录/权限/多租户隔离，默认只监听 `127.0.0.1`，不建议直接暴露公网。
-- **路径白名单**：`RDA_ALLOWED_DATA_ROOTS` 默认为空即拒绝全部输入；附件/技能输入路径校验在
+- **路径白名单**：以项目在对话中确认的数据存储路径作为授权根目录；附件/技能输入路径校验在
   白名单内，技能工作区隔离，产物下载限制在工作区。
 - **确认不是审批**：执行前需要用户显式确认提案，但执行记录**未写入**
   `Execution`/`ApprovalRecord`，仅记录 `Artifact` 与 `ProvenanceRecord`
@@ -697,7 +692,7 @@ npm run build
 
 | 现象 | 原因与处理 |
 |---|---|
-| `input 'xxx' is outside allowed data roots`（HTTP 403） | 输入/附件路径不在 `RDA_ALLOWED_DATA_ROOTS` 内；修改 `.env` 并重启，或把数据放到已放行目录 |
+| `input 'xxx' is outside allowed data roots`（HTTP 403） | 输入/附件路径不在项目已确认的数据存储目录内；在对话中确认/更新数据目录，或把数据放在该目录中 |
 | 找不到技能 / `/api/v1/skills` 为空 | 确认在 `backend/` 目录启动（默认 `RDA_SKILLS_DIR=./skills`），或设置绝对路径 `RDA_SKILLS_DIR` |
 | 响应 `degraded=true` | 未配置 LLM（规则模式）或发生了降级；查看 `note`，配置 `RDA_LLM_PROVIDER/BASE_URL/MODEL` 后重试 |
 | LLM 已配置但 `note` 提示 tool calling failed | 该模型/服务不支持原生工具调用，自动降级 JSON/规则；可换支持 function calling 的模型 |

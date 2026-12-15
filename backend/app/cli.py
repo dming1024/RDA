@@ -3,7 +3,7 @@
 Runs the same orchestration as the HTTP API in-process (no server needed):
 
     cd backend
-    .venv/bin/python -m app.cli --project demo --data-root /abs/data
+    .venv/bin/python -m app.cli --project demo
 
 Interactive commands:
     /help  /exit  /projects  /use <id|name>  /new <name> [data_root]
@@ -37,7 +37,7 @@ from app.core.logging import setup_logging
 from app.db.base import Base, SessionLocal, engine
 from app.db.models import Artifact, Project, Task
 from app.execution.discovery import discover_project_files
-from app.execution.paths import PathNotAllowedError
+from app.execution.paths import PathNotAllowedError, combined_roots
 from app.skills.contract import SkillContractError
 
 HELP_TEXT = """可用命令：
@@ -93,14 +93,25 @@ def _print_projects(db: Session, current_id: str | None = None) -> None:
         return
     for p in projects:
         mark = "*" if p.id == current_id else " "
-        root = p.data_root or "(未设置 data_root)"
+        root = p.data_root or "(未设置，将在对话中确认)"
         print(f"{mark} {p.id}  {p.name}  data_root={root}")
 
 
 def _print_files(db: Session, project: Project, settings: Settings) -> None:
-    files = discover_project_files(db, project, settings.allowed_root_list())
+    if not project.data_root:
+        print("（尚未确认数据存储路径；请在对话中提供数据所在目录的绝对路径）")
+        return
+    resolved_root = Path(project.data_root).expanduser().resolve()
+    if not resolved_root.is_dir():
+        print(f"（数据存储路径不存在或不是目录: {resolved_root}；请在对话中重新提供）")
+        return
+    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    files = discover_project_files(db, project, roots)
     if not files:
-        print("（未发现数据文件；请检查 RDA_ALLOWED_DATA_ROOTS 与项目 data_root）")
+        print(
+            "（目录存在但未发现数据文件；支持 .csv/.tsv/.txt/.gmt/.rds/.h5ad/.xlsx，"
+            "最多向下扫描 3 层，请确认 counts/group 文件在 data_root 内）"
+        )
         return
     for f in files:
         cols = ",".join(f["columns"][:6])
@@ -326,8 +337,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rda", description="R-Discovery Agent local command-line client"
     )
-    parser.add_argument("--project", help="项目名或 ID（不存在且给了 --data-root 时自动创建）")
-    parser.add_argument("--data-root", help="新项目的本地数据目录（需在 RDA_ALLOWED_DATA_ROOTS 内）")
+    parser.add_argument("--project", help="项目名或 ID（不存在时自动创建，数据目录在对话中确认）")
+    parser.add_argument(
+        "--data-root",
+        help="已弃用：数据路径改为在多轮对话中确认，此参数会被忽略",
+    )
     parser.add_argument("--list-projects", action="store_true", help="列出项目后退出")
     parser.add_argument("--message", help="单次发送的消息（非交互模式）")
     parser.add_argument(
@@ -359,15 +373,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             project = _find_project(db, args.project)
             if project is None:
                 if args.data_root:
-                    project = _create_project(db, args.project, args.data_root)
-                    print(f"已创建项目: {project.name} ({project.id})")
-                else:
                     print(
-                        f"未找到项目 {args.project!r}；用 --data-root <目录> 创建新项目，"
-                        "或先运行 --list-projects 查看已有项目。",
+                        "提示：--data-root 已弃用并被忽略；数据存储路径会在对话中确认。",
                         file=sys.stderr,
                     )
-                    return 2
+                project = _create_project(db, args.project, None)
+                print(f"已创建项目: {project.name} ({project.id})")
 
         if args.message is not None or args.action != "message":
             if project is None:

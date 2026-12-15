@@ -24,7 +24,7 @@ from app.core.config import Settings, get_settings
 from app.db.base import get_db
 from app.db.models import Artifact, Project, ProjectContext, ProjectMessage, Task
 from app.execution.discovery import discover_project_files
-from app.execution.paths import PathNotAllowedError
+from app.execution.paths import PathNotAllowedError, combined_roots
 from app.skills.contract import SkillContractError
 from app.skills.registry import discover
 
@@ -157,6 +157,7 @@ def list_files(
     settings: Settings = Depends(get_settings),
 ):
     project = _get_project(db, project_id)
-    files = discover_project_files(db, project, settings.allowed_root_list())
+    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    files = discover_project_files(db, project, roots)
     db.commit()
     return [ProjectFileOut(**item) for item in files]

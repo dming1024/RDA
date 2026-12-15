@@ -1,7 +1,8 @@
 """Local data discovery within a project's authorized data root.
 
 Files are only scanned when ``project.data_root`` exists and is inside the
-configured ``RDA_ALLOWED_DATA_ROOTS`` allow-list (fail-closed otherwise).
+project's conversationally confirmed ``data_root`` (plus legacy allow-list
+entries when provided).
 Discovered files are registered in ``project_files`` and offered to the agent
 as context so it can resolve natural-language references like
 "use the counts and group files in my project folder".

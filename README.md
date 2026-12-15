@@ -33,8 +33,8 @@ cd frontend && npm install && npm run dev   # 代理到 127.0.0.1:8000
 npm run build
 ```
 
-配置：复制 `.env.example` 为 `.env`。需设置 `RDA_ALLOWED_DATA_ROOTS` 放行数据根目录
-（默认空 = 拒绝全部输入路径，安全默认）。
+配置：复制 `.env.example` 为 `.env`。数据存储路径不再通过启动参数或环境变量设置，
+而是在多轮对话中由 Agent 请求并由用户确认（确认后写入 `project.data_root`）。
 
 LLM（可选，OpenAI 兼容接口或 ollama）：
 ```bash
@@ -63,8 +63,9 @@ top-k 相关技能再交给 LLM 工具选择。
 ```bash
 cd /root/r_agent/RDA/backend
 
-# 交互模式（首次用 --data-root 自动创建项目）
-.venv/bin/python -m app.cli --project demo --data-root /abs/data
+# 交互模式（首次自动创建项目；数据目录在对话中确认）
+.venv/bin/python -m app.cli --project demo
+# 然后在对话中输入需求（如“帮我做差异分析”），按提示回复数据存储目录的绝对路径
 
 # 交互命令：直接输入需求即可；/help 查看全部命令
 #   /projects /use <id|name> /new <name> [data_root]
@@ -79,8 +80,8 @@ cd /root/r_agent/RDA/backend
 .venv/bin/python -m app.cli --project demo --action confirm
 ```
 
-仍通过 `.env`（或环境变量）配置，重点是 `RDA_ALLOWED_DATA_ROOTS`；LLM 同样可选，
-未配置时规则模式工作。
+仍通过 `.env`（或环境变量）配置 LLM（可选，未配置时规则模式工作）；
+数据存储路径在多轮对话中确认，无需在启动时或环境中设置。
 
 ## 项目级持续分析（主入口）
 
@@ -88,19 +89,22 @@ cd /root/r_agent/RDA/backend
 与上游产物（如 DE 结果自动作为可视化和富集分析的输入）。
 
 ```bash
-# 创建项目（data_root 需位于 RDA_ALLOWED_DATA_ROOTS 内）
+# 创建项目（无需在创建时指定数据目录）
 curl -X POST http://127.0.0.1:8000/api/v1/projects \
   -H 'Content-Type: application/json' \
-  -d '{"name": "tutorial", "data_root": "/abs/data"}'
+  -d '{"name": "tutorial"}'
 
 # 发现项目数据文件（返回角色/列名，供对话引用）
 curl http://127.0.0.1:8000/api/v1/projects/<project_id>/files
 
 # 发送自然语言需求（LLM 规划意图；无 LLM 时规则规划）
+# 若尚未确认数据目录，会先追问；回复数据目录绝对路径即可
 curl -X POST http://127.0.0.1:8000/api/v1/projects/<project_id>/chat \
   -H 'Content-Type: application/json' \
-  -d '{"content": "比较 treated 和 control 做差异分析，用 edger", "action": "message",
-       "attachments": {"counts": "/abs/data/counts.csv", "group": "/abs/data/group.csv"}}'
+  -d '{"content": "比较 treated 和 control 做差异分析，用 edger", "action": "message"}'
+curl -X POST http://127.0.0.1:8000/api/v1/projects/<project_id>/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"content": "/abs/data", "action": "message"}'
 
 # 缺失参数会追问；信息齐全时返回 state=awaiting_execution_approval 与 proposal
 # 用户显式确认后执行（或 cancel 取消待确认方案）

@@ -10,7 +10,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/rda.db"
     data_dir: str = "./data"
     skills_dir: str = "./skills"
-    allowed_data_roots: str = ""  # colon-separated; empty = deny all
+    # Deprecated compatibility field; data roots are now confirmed in chat.
+    allowed_data_roots: str = ""
     llm_provider: str = "disabled"  # ollama | openai | disabled
     llm_base_url: str = ""
     llm_model: str = ""

@@ -1,6 +1,12 @@
 import os
 
 os.environ.setdefault("RDA_ENV", "test")
+# Keep tests hermetic even when a developer has a local backend/.env.
+os.environ.setdefault("RDA_LLM_PROVIDER", "disabled")
+os.environ.setdefault("RDA_LLM_BASE_URL", "")
+os.environ.setdefault("RDA_LLM_MODEL", "")
+os.environ.setdefault("RDA_LLM_API_KEY", "")
+os.environ.setdefault("RDA_ALLOWED_DATA_ROOTS", "")
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

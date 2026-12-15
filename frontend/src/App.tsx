@@ -72,7 +72,6 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [newName, setNewName] = useState("");
-  const [newDataRoot, setNewDataRoot] = useState("");
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const selectedProject = useMemo(
@@ -123,13 +122,9 @@ export default function App() {
     if (!newName.trim()) return;
     setError(null);
     try {
-      const project = await createProject({
-        name: newName.trim(),
-        data_root: newDataRoot.trim() || undefined,
-      });
+      const project = await createProject({ name: newName.trim() });
       setProjects((prev) => [...prev, project]);
       setNewName("");
-      setNewDataRoot("");
       await selectProject(project.id);
     } catch (err) {
       setError(String(err));
@@ -150,6 +145,7 @@ export default function App() {
       });
       setLastResponse(resp);
       if (action === "message") setInput("");
+      listProjects().then(setProjects).catch(() => {});
       await refreshProject(selectedId);
     } catch (err) {
       setError(String(err));
@@ -188,11 +184,6 @@ export default function App() {
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
             />
-            <input
-              placeholder="数据目录（可选，绝对路径）"
-              value={newDataRoot}
-              onChange={(e) => setNewDataRoot(e.target.value)}
-            />
             <button type="submit">新建项目</button>
           </form>
           <ul className="list">
@@ -203,7 +194,7 @@ export default function App() {
                   onClick={() => void selectProject(p.id)}
                 >
                   <span>{p.name}</span>
-                  <small>{p.data_root || "无数据目录"}</small>
+                  <small>{p.data_root || "数据目录将在对话中确认"}</small>
                 </button>
               </li>
             ))}
@@ -243,7 +234,7 @@ export default function App() {
                 {messages.length === 0 && (
                   <p className="muted">
                     用自然语言描述你的分析需求，例如“先做数据质控探索”或“比较 treated
-                    和 control 做差异分析，用 edger”。数据可放在项目数据目录中自动发现。
+                    和 control 做差异分析，用 edger”。首次分析时按提示在对话中确认数据存储目录即可。
                   </p>
                 )}
                 {pendingProposal && (
