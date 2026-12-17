@@ -909,7 +909,9 @@ def _execute_task(
         stderr_tail = (outcome.result.stderr or "").strip()[-500:]
         stdout_tail = (outcome.result.stdout or "").strip()[-500:]
         detail = stderr_tail or stdout_tail
-        log_path = outcome.workspace / "logs" / "run.log"
+        log_path = outcome.workspace / "logs" / f"{contract.name}.log"
+        if not log_path.is_file():
+            log_path = outcome.run_workspace / "logs" / "run.log"
         content = (
             f"执行失败（exit_code={outcome.result.exit_code}）。"
             + (f"错误信息：{detail}" if detail else "请检查输入或参数后重试。")
@@ -962,7 +964,7 @@ def _execute_task(
         artifacts=recorded,
     )
     _record_expression_suggestion(db, project.id, outcome.summary)
-    preview = _preview_table(contract, outcome.workspace)
+    preview = _preview_table(contract, outcome.run_workspace)
     artifact_names = [a.artifact for a in outcome.result.artifacts]
     text, interpret_degraded, interpret_note = interpret_result(
         skill=contract.name,

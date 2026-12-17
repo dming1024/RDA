@@ -85,7 +85,7 @@ def _result_text(outcome: ExecutionOutcome) -> str:
         f"分析完成（{summary.get('method')}，{summary.get('inference_type')}）。"
         f"显著基因 {summary.get('n_significant')} 个"
         f"（上调 {summary.get('n_up')}，下调 {summary.get('n_down')}）。"
-        "产物已写入任务工作区。"
+        "产物已写入项目工作区 outputs 目录。"
     )
 
 

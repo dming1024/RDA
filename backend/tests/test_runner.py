@@ -99,7 +99,7 @@ def test_run_skill_with_relative_workspace_path(tmp_path, monkeypatch):
 
     assert result.ok and result.exit_code == 0
     assert result.artifacts
-    assert (cwd / "data" / "workspaces" / "p" / "t" / "logs" / "run.log").is_file()
+    assert (cwd / "data" / "workspaces" / "p" / "_runs" / "t" / "logs" / "run.log").is_file()
 
 
 def test_run_skill_rejects_unknown_input(tmp_path):

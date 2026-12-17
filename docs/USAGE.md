@@ -644,18 +644,25 @@ curl -X POST $BASE/tasks/<task_id>/execute \
 
 - SQLite 数据库：`<RDA_DATABASE_URL>`（默认 `backend/data/rda.db`），保存项目、任务、对话、
   项目/任务上下文记忆、产物、血缘与（声明中的）审批/执行表。
-- 执行工作区：
+- 执行工作区按 **分析项目** 组织（同一项目多次 task/运行共享同一结果目录）：
 
 ```text
-<data_dir>/workspaces/<project_id>/<task_id>/<run_id>/
-├── inputs/    复制进的输入文件（带哈希，不改动原始数据）
-├── scripts/   自动生成的薄 I/O 胶水 run.R 与 run_spec.json
-├── logs/      执行日志
-└── outputs/   技能声明的产物文件
+<data_dir>/workspaces/<project_id>/
+├── outputs/                 项目级分析结果（按技能归类）
+│   └── <skill>/
+│       └── DE_result.csv ...  最近产物的稳定路径；同名但内容不同的重跑会带 run_id 后缀
+├── logs/                    每个技能最近一次执行日志 <skill>.log
+└── _runs/                   每次运行的技术存档（不可变，保证血缘可追溯）
+    └── <run_id>/
+        ├── inputs/          复制进的输入文件（带哈希，不改动原始数据）
+        ├── scripts/         自动生成的薄 I/O 胶水 run.R 与 run_spec.json
+        ├── logs/            本次执行日志 run.log
+        └── outputs/         本次技能原始产物
 ```
 
-- 产物记录（`Artifact`）指向工作区 outputs 下的文件；下载接口仅允许访问
-  `<data_dir>/workspaces` 内的文件。
+- 产物记录（`Artifact`）指向项目级 `outputs/<skill>/` 下的文件；下载接口仅允许访问
+  `<data_dir>/workspaces` 内的文件。同名产物若来自不同内容的运行，会以 `<name>_<run_id>`
+  版本化保存，不会覆盖旧产物。
 - 项目上下文通过 `ProjectContext` / `ProjectMessage` 等持久化，支持跨任务继承与重启恢复。
 
 ---

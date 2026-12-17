@@ -94,10 +94,19 @@ def test_execute_skill_success(client, tmp_path):
     for art in body["artifacts"]:
         assert Path(art["path"]).is_file()
 
-    # Workspace lives under the configured data dir.
+    # Results live in the project-level workspace, grouped by skill.
+    project_ws = tmp_path / "data" / "workspaces" / task["project_id"]
     ws = Path(body["workspace"])
+    assert ws == project_ws
     assert ws.is_relative_to(tmp_path / "data" / "workspaces")
-    assert (ws / "outputs" / "DE_result.csv").is_file()
+    assert (ws / "outputs" / "differential_expression" / "DE_result.csv").is_file()
+    assert all(
+        Path(a["path"]).is_relative_to(project_ws / "outputs" / "differential_expression")
+        for a in body["artifacts"]
+    )
+    # Technical run archive is kept separate (no task-id directories).
+    assert (ws / "_runs" / body["run_id"] / "outputs" / "DE_result.csv").is_file()
+    assert not (ws / task["id"]).exists()
 
     arts = client.get(f"/api/v1/tasks/{task['id']}/artifacts")
     assert arts.status_code == 200
@@ -186,3 +195,37 @@ def test_execute_invalid_params_422(client, tmp_path):
         },
     )
     assert resp.status_code == 422
+
+
+def test_repeated_runs_share_project_outputs_without_overwriting(client, tmp_path):
+    _use_settings(tmp_path)
+    project, task = _make_task(client)
+    counts, group = _write_fixtures(tmp_path)
+
+    def _run(method: str):
+        return client.post(
+            f"/api/v1/tasks/{task['id']}/execute",
+            json={
+                "skill": "differential_expression",
+                "inputs": {"counts": str(counts), "group": str(group)},
+                "params": {"contrast": "treated_vs_control", "method": method, "min_count": 1},
+            },
+        ).json()
+
+    first = _run("edger")
+    first_path = next(a["path"] for a in first["artifacts"] if a["artifact"] == "de_summary")
+    first_bytes = Path(first_path).read_bytes()
+
+    second = _run("limma")
+    second_path = next(a["path"] for a in second["artifacts"] if a["artifact"] == "de_summary")
+    assert Path(second_path).read_bytes() != first_bytes
+    # Different content never overwrites the earlier artifact; it is versioned.
+    assert second_path != first_path
+    assert Path(first_path).read_bytes() == first_bytes
+    project_ws = tmp_path / "data" / "workspaces" / project["id"]
+    assert Path(first_path).is_relative_to(project_ws / "outputs" / "differential_expression")
+    assert Path(second_path).is_relative_to(project_ws / "outputs" / "differential_expression")
+    # Both technical runs are archived under _runs without task directories.
+    assert (project_ws / "_runs" / first["run_id"]).is_dir()
+    assert (project_ws / "_runs" / second["run_id"]).is_dir()
+    assert not (project_ws / task["id"]).exists()

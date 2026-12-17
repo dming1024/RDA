@@ -1,7 +1,7 @@
 """Host-side execution runner for R skills.
 
 The runner writes only *thin, deterministic I/O glue*: it resolves inputs and
-parameters, copies inputs into the task workspace, and invokes the skill's
+parameters, copies inputs into the run workspace, and invokes the skill's
 library entrypoint (e.g. ``run_de(inputs, params, output_dir)``). The core
 statistical analysis lives in the skill library, never in generated code.
 """
