@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import json
+from pathlib import Path
 from typing import Any
 
 from app.agent.llm import LLMError, LLMProvider
@@ -148,6 +150,118 @@ def _artifact_lines(memory: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _de_gene_answer_lines(content: str | None, memory: dict[str, Any]) -> list[str]:
+    text = (content or "").lower()
+    if not any(k in text for k in ("基因", "上调", "下调", "哪些", "列表", "名单", "top")):
+        return []
+    artifact = memory.get("latest_artifact:de_result")
+    path = artifact.get("path") if isinstance(artifact, dict) else None
+    if not isinstance(path, str) or not Path(path).is_file():
+        return []
+    summary = memory.get("summary:differential_expression")
+    summary = summary if isinstance(summary, dict) else {}
+    try:
+        padj_cut = float(summary.get("padj_cutoff", 0.05))
+    except (TypeError, ValueError):
+        padj_cut = 0.05
+    try:
+        lfc_cut = float(summary.get("lfc_cutoff", 1.0))
+    except (TypeError, ValueError):
+        lfc_cut = 1.0
+    rows: list[tuple[float, str, float]] = []
+    try:
+        with Path(path).open(newline="", encoding="utf-8", errors="replace") as fh:
+            reader = csv.DictReader(fh)
+            if not reader.fieldnames:
+                return []
+            lookup = {name.strip().lower(): name for name in reader.fieldnames}
+            gene_col = lookup.get("gene") or lookup.get("gene_id") or reader.fieldnames[0]
+            lfc_col = lookup.get("logfc") or lookup.get("log2foldchange")
+            padj_col = lookup.get("padj") or lookup.get("fdr")
+            if not lfc_col or not padj_col:
+                return []
+            for row in reader:
+                try:
+                    padj = float(row.get(padj_col) or "nan")
+                    lfc = float(row.get(lfc_col) or "nan")
+                except ValueError:
+                    continue
+                if padj == padj and padj < padj_cut and abs(lfc) > lfc_cut:
+                    rows.append((padj, str(row.get(gene_col) or ""), lfc))
+    except OSError:
+        return []
+    if not rows:
+        return []
+    rows.sort(key=lambda item: (item[0], -abs(item[2]), item[1]))
+    up = [g for _, g, lfc in rows if lfc > 0 and g]
+    down = [g for _, g, lfc in rows if lfc < 0 and g]
+    lines = [
+        f"差异结果中显著基因共 {len(rows)} 个（上调 {len(up)}，下调 {len(down)}；"
+        f"阈值 padj<{padj_cut} 且 |logFC|>{lfc_cut}）。"
+    ]
+    if up:
+        lines.append("上调（按 padj 排序前 10 个）：" + "、".join(up[:10]))
+    if down:
+        lines.append("下调（按 padj 排序前 10 个）：" + "、".join(down[:10]))
+    lines.append(f"完整列表见产物：{path}")
+    return lines
+
+
+def _pathway_answer_lines(content: str | None, memory: dict[str, Any]) -> list[str]:
+    text = (content or "").lower()
+    gsea = any(k in text for k in ("gsea", "预排序", "prerank"))
+    enrich = any(k in text for k in ("富集", "enrich", "go", "通路", "pathway", "ora"))
+    if gsea:
+        skill, artifact = "gsea_prerank", "gsea_result"
+    elif enrich:
+        skill, artifact = "enrichment_analysis", "enrichment_result"
+    else:
+        return []
+    if not any(
+        k in text
+        for k in ("最显著", "前", "top", "哪些", "通路", "pathway", "列表", "结果", "显著", "排名")
+    ):
+        return []
+    entry = memory.get(f"latest_artifact:{artifact}")
+    path = entry.get("path") if isinstance(entry, dict) else None
+    if not isinstance(path, str) or not Path(path).is_file():
+        return []
+    import re as _re
+
+    match = _re.search(r"(?:前|top\s*)(\d+)", text)
+    limit = int(match.group(1)) if match else 5
+    limit = max(1, min(limit, 20))
+    try:
+        with Path(path).open(newline="", encoding="utf-8", errors="replace") as fh:
+            rows = list(csv.DictReader(fh))
+    except OSError:
+        return []
+    if not rows:
+        return []
+    def _padj(row: dict[str, str]) -> float:
+        try:
+            value = float(row.get("padj") or "nan")
+            return value if value == value else float("inf")
+        except ValueError:
+            return float("inf")
+    rows.sort(key=_padj)
+    out = [f"{'GSEA' if gsea else '富集'}结果最显著的前 {min(limit, len(rows))} 条通路："]
+    for row in rows[:limit]:
+        pathway = row.get("pathway") or row.get("term") or "?"
+        padj = row.get("padj", "")
+        if gsea:
+            out.append(
+                f"- {pathway}（NES={row.get('NES', '')}，padj={padj}，size={row.get('size', '')}）"
+            )
+        else:
+            out.append(
+                f"- {pathway}（padj={padj}，overlap={row.get('n_overlap', '')}，"
+                f"fold={row.get('fold_enrichment', '')}）"
+            )
+    out.append(f"完整结果见产物：{path}")
+    return out
+
+
 def deterministic_answer(
     content: str | None,
     memory: dict[str, Any],
@@ -197,6 +311,9 @@ def deterministic_answer(
             lines.append("当前可用的最新产物：\n" + "\n".join(arts))
         else:
             lines.append("项目中尚无已生成的产物。")
+
+    lines.extend(_de_gene_answer_lines(content, memory))
+    lines.extend(_pathway_answer_lines(content, memory))
 
     if not lines:
         last_task = memory.get("last_task_id")

@@ -177,11 +177,24 @@ def run_skill(
 
 def _base_env() -> dict[str, str]:
     import os
+    from pathlib import Path as _Path
 
     env = dict(os.environ)
-    # Deterministic, warning-free locale for reproducible R output.
-    env["LC_ALL"] = "C"
-    env["LANG"] = "C"
+    # Deterministic, warning-free locale for reproducible R output.  Keep
+    # LC_CTYPE UTF-8 when available so R can read/write UTF-8 data (e.g.
+    # Chinese sample group names); numeric/time/collation stay C for
+    # deterministic output.
+    has_c_utf8 = (
+        _Path("/usr/lib/locale/C.utf8").exists()
+        or _Path("/usr/lib/locale/C.UTF-8").exists()
+    )
+    utf8_locale = "C.UTF-8" if has_c_utf8 else "C"
+    env.pop("LC_ALL", None)
+    env["LANG"] = utf8_locale
+    env["LC_CTYPE"] = utf8_locale
+    env["LC_NUMERIC"] = "C"
+    env["LC_TIME"] = "C"
+    env["LC_COLLATE"] = "C"
     return env
 
 

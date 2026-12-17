@@ -5,9 +5,10 @@ language: r
 description: >-
   Over-representation analysis (hypergeometric test + BH correction) of
   significant genes from a differential-expression result against gene sets
-  supplied as a GMT file (or the bundled demo gene sets when omitted). Use
-  when the user asks for enrichment, pathway, gene-set or GO-like analysis of
-  previous DE results.
+  supplied as a GMT file, or built-in human GO gene sets (GO BP/CC/MF via
+  org.Hs.eg.db/GO.db, offline) when no GMT is provided and the input is not the
+  demo gene-id format. Use when the user asks for enrichment, functional
+  annotation, pathway, gene-set or GO analysis of previous DE results.
 triggers:
   - 富集
   - enrichment
@@ -17,6 +18,10 @@ triggers:
   - 基因集
   - gmt
   - go分析
+  - go富集
+  - go enrichment
+  - 功能分析
+  - 功能富集
   - ora
 entrypoint:
   file: lib/analysis.R
@@ -45,8 +50,8 @@ params:
     direction:
       type: string
       enum: [up, down, all]
-      default: up
-      description: "Which significant genes to test: upregulated, downregulated, or all."
+      default: all
+      description: "Which significant genes to test: upregulated, downregulated, or all (default all)."
     min_gene_set_size:
       type: integer
       default: 2
@@ -55,6 +60,11 @@ params:
       type: integer
       default: 500
       description: "Maximum gene-set size within the background."
+    gene_set_collection:
+      type: string
+      enum: [auto, demo, go_bp, go_cc, go_mf]
+      default: auto
+      description: "When no GMT is supplied: auto falls back to bundled GO BP gene sets for human gene symbols (or demo sets for g01-style demo ids); demo/go_bp/go_cc/go_mf force a collection."
 outputs:
   - artifact: enrichment_result
     kind: table
@@ -100,9 +110,11 @@ outputs:
 ## 必须澄清的问题
 
 - `de_result`：可以是上游 `de_result` artifact；若用户提供自有文件路径，需确认路径合法。
-- `gene_sets`：用户提供 GMT 文件时使用；未提供时自动使用技能内置演示基因集，
-  并在结果解读中明确说明 `gene_set_source` 为演示数据。
-- `direction`：默认 `up`；用户明确说“下调”用 `down`，“全部/双向”用 `all`。
+- `gene_sets`：用户提供 GMT 文件时使用；未提供时按 `gene_set_collection=auto`
+  自动选择：若基因 ID 与内置演示集（g01…g50）匹配则用演示集，否则使用本地
+  `org.Hs.eg.db + GO.db` 构建的人 GO BP 基因集（`gene_set_source=bundled_go_bp_gene_sets`）。
+  用户明确说 GO（如“GO 富集”“GO CC”“分子功能”）时优先使用对应 GO 本体。
+- `direction`：默认 `all`（上下调一起）；用户明确说“上调”用 `up`，“下调”用 `down`。
 - `padj_cutoff` / `lfc_cutoff`：默认 0.05 / 1.0，用户显式指定时覆盖。
 
 ## 产出
@@ -114,7 +126,10 @@ outputs:
 ## 结果解读
 
 - 报告选入基因数、背景基因数、检验通路数、显著通路数以及最显著通路。
-- 若使用内置演示基因集，必须提醒用户正式分析请提供真实 GMT 基因集。
+- 若 `gene_set_source=bundled_demo_gene_sets`，必须提醒用户这是演示基因集，正式分析请提供真实 GMT 基因集。
+- 若 `gene_set_source` 为 `bundled_go_bp_gene_sets` / `bundled_go_cc_gene_sets` / `bundled_go_mf_gene_sets`，
+  说明使用的是本地离线 GO 基因注释（org.Hs.eg.db/GO.db，人源），不要称为“演示基因集”；
+  可提示如需最新 MSigDB/Hallmark/KEGG 等请提供 GMT 文件。
 - 显著性基于 BH 校正后的 `padj`；不要把未校正 p 值当作结论依据。
 
 ## 注意事项

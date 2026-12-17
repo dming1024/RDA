@@ -606,7 +606,9 @@ def _inherit_project_context(
 
     # inputs
     for key, spec in contract.inputs.items():
-        if key in ctx_map:
+        existing = ctx_map.get(key)
+        had_inferred = existing is not None and existing.status == "agent_inferred"
+        if existing is not None and not had_inferred:
             continue
         # a) previously confirmed input for this project
         mem_row = memory_ctx.get(f"input:{key}")
@@ -636,6 +638,10 @@ def _inherit_project_context(
                 inherited = True
                 notes.append(f"inherited input {key} from project context")
         if inherited:
+            continue
+        if had_inferred:
+            # Keep LLM-inferred inputs for explicit confirmation unless a
+            # confirmed project-context value can replace them.
             continue
         # b) latest upstream artifact whose logical name equals the input key
         entry = artifacts.get(key)
@@ -680,23 +686,28 @@ def _inherit_project_context(
     # params from project memory (only valid against this contract)
     ctx_map = get_context_map(db, task.id)
     for key, spec in contract.params.items():
-        if key in ctx_map:
+        existing = ctx_map.get(key)
+        had_inferred = existing is not None and existing.status == "agent_inferred"
+        if existing is not None and not had_inferred:
             continue
         mem_row = memory_ctx.get(f"param:{key}")
         if mem_row is not None:
             value = (mem_row.value_json or {}).get("value")
-            if value is None or not _param_ok(spec, value):
+            if value is not None and _param_ok(spec, value):
+                upsert_field(
+                    db,
+                    task_id=task.id,
+                    key=key,
+                    value=value,
+                    status="user_confirmed",
+                    source="project_context",
+                    evidence="inherited from project context",
+                    is_required=key in required,
+                )
                 continue
-            upsert_field(
-                db,
-                task_id=task.id,
-                key=key,
-                value=value,
-                status="user_confirmed",
-                source="project_context",
-                evidence="inherited from project context",
-                is_required=key in required,
-            )
+            if had_inferred:
+                continue
+        elif had_inferred:
             continue
         sug_row = memory_ctx.get(f"suggested_param:{key}")
         if sug_row is None:

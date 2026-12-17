@@ -64,7 +64,8 @@ _CONTRAST_RE = re.compile(
     re.IGNORECASE,
 )
 _CN_CONTRAST_RE = re.compile(
-    r"(?:比较|对比)\s*([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:和|与|跟)\s*([A-Za-z][A-Za-z0-9_.+/-]*)"
+    r"(?:比较|对比)\s*([^\s，。、；;和与跟]+)\s*(?:和|与|跟)\s*"
+    r"([^\s，。、；;和与跟]+?)(?=\s|做|进行|分析|的|，|。|；|;|$)"
 )
 _ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])/(?:[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+)")
 _REL_FILE_RE = re.compile(
@@ -236,6 +237,39 @@ def requests_file_inspection(content: str | None, *, has_target: bool = False) -
     return any(cue in text for cue in cues)
 
 
+_INFO_QUESTION_CUES = (
+    "?", "？", "是什么", "什么", "哪些", "有哪些", "哪个", "哪条", "哪几条",
+    "多少", "几个", "几条", "最显著", "前5", "前 5", "前几", "前 5 条",
+    "有没有", "是否", "怎么样", "如何", "为什么", "排名前", "是谁",
+    "包含哪些", "里面有什么", "是什么？",
+)
+_INFO_ACTION_CUES = (
+    "帮我做", "做一下", "做一次", "做这个", "做差异", "做富集", "做gsea",
+    "做聚类", "做质控", "帮我跑", "跑一下", "运行", "重新跑", "重跑", "再跑",
+    "生成", "画图", "画一个", "画个", "帮我画", "给我画", "绘制", "执行",
+    "计算一下", "开始分析", "分析一下", "帮我分析", "改成", "改为", "换成",
+    "换用", "修改", "调整", "只做", "只保留", "导出", "保存", "重新分析",
+)
+
+
+def is_informational_question(content: str | None) -> bool:
+    """True for pure questions about existing results/data.
+
+    Distinguishes ``富集分析最显著的前5条通路是什么？`` (question) from
+    ``帮我做一下富集分析`` (run request) even though both contain ``分析``.
+    """
+    text = (content or "").strip().lower()
+    if not text:
+        return False
+    if not any(cue in text for cue in _INFO_QUESTION_CUES):
+        return False
+    if any(cue in text for cue in _INFO_ACTION_CUES):
+        return False
+    if has_modify_marker(content):
+        return False
+    return True
+
+
 def classify_intent(
     content: str | None,
     *,
@@ -244,6 +278,8 @@ def classify_intent(
     last_skill: str | None,
 ) -> tuple[str, str | None]:
     text = content or ""
+    if is_informational_question(text):
+        return "question", pending["skill"] if pending else None
     requested = detect_skill(text, registry)
     question = has_question_marker(text)
     run_verb = has_run_verb(text)
@@ -393,12 +429,25 @@ def rule_extract_project(
                 _add_param(contract, params, notes, "inference_type", itype, itype)
                 break
     if "direction" in contract.params:
-        if re.search(r"(上调|up[- ]?regulated|(?<![A-Za-z0-9_])up(?![A-Za-z0-9_])|只.*上调)", lowered):
+        if re.search(r"(上下调|双向|全部|所有|(?<![A-Za-z0-9_])all(?![A-Za-z0-9_])|both)", lowered):
+            _add_param(contract, params, notes, "direction", "all", "all")
+        elif re.search(r"(上调|up[- ]?regulated|(?<![A-Za-z0-9_])up(?![A-Za-z0-9_])|只.*上调)", lowered):
             _add_param(contract, params, notes, "direction", "up", "up")
         elif re.search(r"(下调|down[- ]?regulated|(?<![A-Za-z0-9_])down(?![A-Za-z0-9_])|只.*下调)", lowered):
             _add_param(contract, params, notes, "direction", "down", "down")
-        elif re.search(r"(全部|所有|(?<![A-Za-z0-9_])all(?![A-Za-z0-9_])|上下调)", lowered):
-            _add_param(contract, params, notes, "direction", "all", "all")
+
+    if "gene_set_collection" in contract.params:
+        collection = None
+        if re.search(r"(go[-_ ]?cc|细胞组分|cellular component)", lowered):
+            collection = "go_cc"
+        elif re.search(r"(go[-_ ]?mf|分子功能|molecular function)", lowered):
+            collection = "go_mf"
+        elif re.search(r"(go[-_ ]?bp|生物学过程|biological process|go富集|go分析|go enrichment|(?<![a-z0-9])go(?![a-z0-9]))", lowered):
+            collection = "go_bp"
+        elif re.search(r"(演示|demo)", lowered):
+            collection = "demo"
+        if collection:
+            _add_param(contract, params, notes, "gene_set_collection", collection, collection)
 
     if "group_field" in contract.params:
         for pattern in (

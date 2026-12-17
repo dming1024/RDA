@@ -22,7 +22,13 @@ from typing import Any
 
 from app.agent.extract import FieldPatch
 from app.agent.llm import LLMError, LLMProvider
-from app.agent.rules import ProjectExtraction, rule_project_extraction, strip_fence
+from app.agent.rules import (
+    ProjectExtraction,
+    is_informational_question,
+    rule_extract_project,
+    rule_project_extraction,
+    strip_fence,
+)
 from app.agent.tooling import (
     ANSWER_QUESTION_TOOL,
     CANCEL_PENDING_TOOL,
@@ -72,7 +78,11 @@ SYSTEM_PROMPT = (
     "this or earlier turns; use 'agent_inferred' for inferred values.\n"
     "- For questions, put the answer in 'answer' based only on memory/results/file "
     "previews; never invent numbers or results that are not present in the provided "
-    "context.\n"
+    "context. Use artifact_previews (e.g. top rows of de_result) to answer questions "
+    "like '哪些基因显著上调/下调'; if no result exists yet, say so and suggest the "
+    "skill to run. Do NOT choose an analysis skill just to answer an informational "
+    "question about existing results; conversely, requests like '看看数据质量' or "
+    "'帮我看看数据质量怎么样' ARE requests to run QC and should choose explore_data.\n"
     "- If the user asks to view/inspect/show a file (its columns, rows, sample groups, "
     "contents), use intent 'question' and answer from the file preview in "
     "discovered_files; do NOT propose an analysis skill unless the user also asks to "
@@ -80,6 +90,9 @@ SYSTEM_PROMPT = (
     "- If the user is continuing a previous analysis (e.g. enrichment of the previous "
     "DE result, rerun with another method/threshold), prefer next_step/modify_analysis "
     "and reuse memory/artifacts.\n"
+    "- If the user asks for a figure/result already present in artifact_previews "
+    "(e.g. volcano from a completed differential_expression), answer with its path "
+    "and do not rerun an analysis skill unless parameters/method should change.\n"
     "- Answer in the same language as the user's message."
 )
 
@@ -122,6 +135,114 @@ def skill_catalog(
             item["instructions"] = contract.instructions[:6000]
         catalog.append(item)
     return catalog
+
+
+def _artifact_grounds_input(
+    value: str, key: str, artifacts: dict[str, dict[str, Any]]
+) -> str | None:
+    """Return matched artifact label when ``value`` refers to a project artifact."""
+    if value.startswith(("latest:", "artifact:")):
+        return value
+    if not artifacts:
+        return None
+    name = Path(value).name.lower()
+    for artifact_name, entry in artifacts.items():
+        path = str(entry.get("path") or "")
+        if not path:
+            continue
+        if value == path or Path(path).name.lower() == name:
+            return artifact_name
+    if key in artifacts and value in (key, f"latest:{key}"):
+        return key
+    return None
+
+
+_ARTIFACT_ALIAS_GROUPS = (
+    ("gsea", ("gsea", "预排序", "prerank")),
+    ("enrichment", ("富集", "enrich", "通路", "pathway", "go ") ),
+    ("de", ("差异", "基因", "上调", "下调", "显著", "火山", "volcano", "de_result")),
+    ("cluster", ("聚类", "cluster", "相关", "correlation", "离群", "outlier", "热图", "heatmap")),
+    ("qc", ("质控", "qc", "质量", "离群", "outlier", "pca")),
+    ("viz", ("top", "条形图", "画图", "可视化", "plot", "图")),
+)
+
+
+def _artifact_relevance(name: str, content: str | None) -> int:
+    text = (content or "").lower()
+    if not text:
+        return 0
+    lname = name.lower()
+    score = 0
+    for group, keywords in _ARTIFACT_ALIAS_GROUPS:
+        if not any(kw in text for kw in keywords):
+            continue
+        if group == "gsea" and lname.startswith("gsea"):
+            score += 10
+        elif group == "enrichment" and lname.startswith("enrichment"):
+            score += 8
+        elif group == "de" and (lname.startswith("de_") or lname == "volcano"):
+            score += 8
+        elif group == "cluster" and ("cluster" in lname or "correlation" in lname):
+            score += 8
+        elif group == "qc" and (lname.startswith("qc") or lname == "sample_qc" or lname == "pca"):
+            score += 6
+        elif group == "viz" and (lname.startswith("top_genes") or lname == "volcano"):
+            score += 6
+    return score
+
+
+def _artifact_preview_entries(
+    memory: dict[str, Any],
+    content: str | None = None,
+    *,
+    max_artifacts: int = 10,
+    max_rows: int = 10,
+) -> list[dict[str, Any]]:
+    """Bounded previews of the latest project artifacts for question answering."""
+    candidates: list[dict[str, Any]] = []
+    for key, value in memory.items():
+        if key.startswith("latest_artifact:") and isinstance(value, dict):
+            candidates.append(value)
+    last = memory.get("last_artifacts")
+    if isinstance(last, dict):
+        for value in last.values():
+            if isinstance(value, dict):
+                candidates.append(value)
+    # Drop duplicates and normalized input artifacts (not analysis results).
+    unique: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for item in candidates:
+        name = item.get("artifact")
+        if not isinstance(name, str) or not name or name in seen_names:
+            continue
+        if name.startswith("normalized:"):
+            continue
+        seen_names.add(name)
+        unique.append(item)
+    unique.sort(key=lambda item: -_artifact_relevance(str(item.get("artifact")), content))
+    entries: list[dict[str, Any]] = []
+    for item in unique[:max_artifacts]:
+        name = str(item.get("artifact"))
+        path = item.get("path")
+        if not isinstance(path, str) or not Path(path).is_file():
+            continue
+        entry: dict[str, Any] = {
+            "artifact": name,
+            "kind": item.get("kind"),
+            "path": path,
+        }
+        try:
+            pv = preview_file(path, max_rows=max_rows, max_cols=10)
+            for field in (
+                "columns", "n_columns", "n_rows", "preview_rows",
+                "column_stats", "preview_lines", "note",
+            ):
+                if field in pv and pv.get(field) not in (None, []):
+                    entry[field] = pv[field]
+        except Exception:
+            pass
+        entries.append(entry)
+    return entries
 
 
 def _discovered_file_entries(
@@ -186,6 +307,7 @@ def build_llm_payload(
             "pending_proposal": pending,
             "skills": skill_catalog(registry, include_instructions=include_instructions),
             "project_memory": memory,
+            "artifact_previews": _artifact_preview_entries(memory, content),
             "discovered_files": _discovered_file_entries(files, content),
             "recent_messages": recent_messages[-12:],
         },
@@ -283,6 +405,47 @@ def _ground_input_status(
     return "agent_inferred"
 
 
+_DIRECT_QUESTION_PROMPT = (
+    "You answer the user's question about the project. Use ONLY the provided "
+    "project_memory, artifact_previews, discovered_files previews, "
+    "recent_messages and pending_proposal. Never invent numbers, gene names, "
+    "pathways or results that are not present in the provided context. If the "
+    "preview only shows a subset, say so and point to the artifact path. "
+    "If no relevant analysis result exists yet, say so and suggest which skill "
+    "to run instead of inventing values. "
+    "Answer in the same language as the user's question, concisely."
+)
+
+
+def _answer_question_directly(provider: Any, payload: str) -> str | None:
+    if provider is None or not callable(getattr(provider, "complete_with_tools", None)):
+        return None
+    try:
+        from app.agent.tooling import builtin_tool_schemas
+
+        tools = [
+            t for t in builtin_tool_schemas()
+            if t["function"]["name"] == ANSWER_QUESTION_TOOL
+        ]
+        if not tools:
+            return None
+        response = provider.complete_with_tools(
+            _DIRECT_QUESTION_PROMPT, payload, tools, tool_choice="auto"
+        )
+    except Exception:
+        return None
+    for call in response.tool_calls or []:
+        if call.name == ANSWER_QUESTION_TOOL:
+            answer = call.arguments.get("answer")
+            if isinstance(answer, str) and answer.strip():
+                return answer.strip()
+        else:
+            # A non-answer tool call is not a valid answer; ignore it.
+            continue
+    content = (response.content or "").strip()
+    return content or None
+
+
 def _plan_with_tools(
     content: str | None,
     *,
@@ -361,6 +524,36 @@ def _plan_with_tools(
             llm_intent=True,
         )
 
+    has_project_results = bool(artifacts) or any(
+        key.startswith(("latest_artifact:", "summary:", "last_summary"))
+        for key in memory
+    )
+    if (
+        explicit is None
+        and has_project_results
+        and is_informational_question(content)
+        and call.name in registry
+    ):
+        # The model misrouted a pure informational question into a skill tool;
+        # answer it from the provided previews instead of proposing an analysis.
+        answer = _answer_question_directly(provider, payload)
+        if answer is None:
+            from app.agent.interpret import deterministic_answer
+
+            answer = deterministic_answer(content, memory, project_name="项目")
+        notes.append(
+            f"LLM called skill tool {call.name!r} for an informational question; "
+            "answered directly instead"
+        )
+        return ProjectExtraction(
+            intent="question",
+            skill=pending["skill"] if pending else None,
+            answer=answer,
+            degraded=False,
+            note="; ".join(notes),
+            llm_intent=True,
+        )
+
     if explicit is not None and call.name != explicit:
         notes.append(f"used explicit skill {explicit!r} instead of {call.name!r}")
         skill_name = explicit
@@ -409,9 +602,18 @@ def _plan_with_tools(
                 # LLM mapping to one of its discovered files is grounded.
                 status = "user_confirmed"
                 evidence = f"matched discovered project file: {found['rel_path']}"
+        if status == "agent_inferred":
+            artifact_label = _artifact_grounds_input(value, key, artifacts)
+            if artifact_label is not None:
+                # Referencing an existing project artifact (e.g. latest
+                # de_result from a previous step) inherits trusted provenance,
+                # so no extra confirmation is needed.
+                status = "user_confirmed"
+                evidence = f"matched project artifact: {artifact_label}"
         inputs.append(FieldPatch(key, value, status, "llm_tool", evidence))
 
     params: list[FieldPatch] = []
+    rule_values: dict[str, Any] | None = None
     for key, spec in contract.params.items():
         if key not in args or args[key] is None:
             continue
@@ -427,6 +629,15 @@ def _plan_with_tools(
             if status == "user_confirmed"
             else "inferred from LLM tool call"
         )
+        if status == "agent_inferred":
+            if rule_values is None:
+                r_inputs, r_params, _ = rule_extract_project(content, contract, files)
+                rule_values = {
+                    patch.key: patch.value for patch in (*r_inputs, *r_params)
+                }
+            if key in rule_values and str(rule_values[key]).lower() == str(value).lower():
+                status = "user_confirmed"
+                evidence = f"confirmed by rule extraction: {key}={value}"
         params.append(FieldPatch(key, value, status, "llm_tool", evidence))
 
     intent = (
@@ -489,6 +700,22 @@ def _plan_with_json(
     if explicit_skill and explicit_skill in registry:
         skill = explicit_skill
 
+    if explicit_skill is None and is_informational_question(content):
+        answer_value = data.get("answer")
+        if not isinstance(answer_value, str) or not answer_value.strip():
+            from app.agent.interpret import deterministic_answer
+
+            answer_value = deterministic_answer(content, memory, project_name="项目")
+        notes.append("informational question answered from context/previews")
+        return ProjectExtraction(
+            intent="question",
+            skill=pending["skill"] if pending else None,
+            answer=answer_value.strip(),
+            degraded=False,
+            note="; ".join(notes) if notes else None,
+            llm_intent=True,
+        )
+
     contract: SkillContract | None = registry.get(skill) if skill is not None else None
     inputs: list[FieldPatch] = []
     params: list[FieldPatch] = []
@@ -508,6 +735,11 @@ def _plan_with_json(
             if status not in _ALLOWED_STATUSES:
                 status = "agent_inferred"
             evidence = item.get("evidence")
+            if status != "user_confirmed":
+                artifact_label = _artifact_grounds_input(value, key, artifacts)
+                if artifact_label is not None:
+                    status = "user_confirmed"
+                    evidence = f"matched project artifact: {artifact_label}"
             inputs.append(
                 FieldPatch(
                     key,

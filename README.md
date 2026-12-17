@@ -172,6 +172,13 @@ curl -X POST http://127.0.0.1:8000/api/v1/tasks/<task_id>/execute \
   复检通过后再进入技能提案/执行；无法修复或存在语义歧义时返回诊断并转追问。LLM 可用时可
   从固定适配算子目录中提出声明式计划，但同样必须通过确定性复检才会被采用；尚不支持 LLM
   自由生成预处理代码（Tier 2 见 `docs/BACKLOG.md`）。
+- 只读文件查看与结果问答已完成：请求查看文件会直接返回受限预览（列/行数/样例/取值分布）；
+  问结果（显著基因、top 通路、离群样本、已有图路径）基于项目记忆与 `artifact_previews`
+  回答，不重复运行分析；上游产物引用与已确认项目记忆参数自动接地，LLM 误路由的纯问句会被
+  纠正为问答。详见 `docs/USAGE.md` §5.5。
+- 富集/GSEA 基因集：未提供 GMT 时，真实人源基因（Symbol/Ensembl/Entrez）自动使用本地离线
+  GO BP 基因集（`org.Hs.eg.db + GO.db`，可在 `go_bp/go_cc/go_mf` 间选择），演示基因 ID 仍用
+  内置演示集；`direction` 默认 `all`；R 子进程保留 UTF-8 `LC_CTYPE`，支持中文分组名。
 - 内置 7 个技能均以真实 `Rscript` 端到端测试覆盖；依赖限于本机已安装的 R 包
   （`DESeq2` 在当前宿主缺失，走 edgeR/limma 路径）。
 - 会话内确认**不是**不可篡改审批：执行**未**写入 `Execution`/`ApprovalRecord`，

@@ -340,10 +340,23 @@ inputs:
 
 ---
 
+### 5.5 文件查看与结果问答
+
+- 直接要求查看数据文件（如“请你查看下 group_table.csv”“sample_info.csv 里有哪些分组”）
+  会走只读预览：返回路径、列名、数据行数、前几行与低基数列取值分布（如各分组样本数），
+  文件必须位于项目已授权的 `data_root` 内；不会误触发 `explore_data` 等分析技能。
+- 询问已有结果（“哪些基因显著上调/下调”“富集最显著的前5条通路是什么”“有没有离群样本”）
+  会基于项目记忆、产物预览（`artifact_previews`）与 `de_result`/`enrichment_result`/
+  `gsea_result` 表格回答，不应重新运行分析；若问及已有图（如火山图）会返回现有产物路径。
+- LLM 规划中引用的上游产物（如 `de_result` 路径 / `latest:de_result`）与已确认的项目记忆
+  参数会自动接地为已确认值，不再重复追问；模型误把纯问句路由成技能调用时会被纠正为问答。
+
 ## 6. 内置技能参考
 
 所有技能共享约定：核心参数校验由 `skill.md` frontmatter 驱动，输出文件必须满足声明的
 schema（列名/数值类型/JSON required_keys/figure 非空）才会记录为 `Artifact`。
+R 子进程默认使用确定性 locale（`LC_NUMERIC/LC_TIME/LC_COLLATE=C`），并在可用时保留
+`LC_CTYPE=C.UTF-8`，因此支持中文分组名（如 `对照组` / `处理组`）与 UTF-8 数据。
 
 ### 6.1 `differential_expression` — 差异表达分析
 - 触发示例：差异分析、differential、edger、limma、比较/对比两组
@@ -352,7 +365,7 @@ schema（列名/数值类型/JSON required_keys/figure 非空）才会记录为 
 
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `contrast` | string（必需） | — | `A_vs_B`，logFC > 0 表示 A 相对 B 上调 |
+| `contrast` | string（必需） | — | `A_vs_B`，logFC > 0 表示 A 相对 B 上调；支持中文/含 `. + / -` 的组名 |
 | `method` | enum | `auto` | `auto` / `deseq2` / `edger` / `limma` |
 | `expression_type` | enum | `counts` | `counts` / `tpm` / `fpkm` / `logcpm` / `other`；非 counts 强制 limma-trend 且 exploratory |
 | `min_count` | number | `10` | 低表达过滤阈值 |
@@ -375,12 +388,22 @@ schema（列名/数值类型/JSON required_keys/figure 非空）才会记录为 
 - 产出：`top_genes`（CSV）、`viz_summary`（JSON）、`top_genes_bar`（PNG）
 
 ### 6.4 `enrichment_analysis` — 过表达富集（ORA）
+
+- 未提供 `gene_sets` 时：`gene_set_collection=auto` 会对真实人源基因符号/Ensembl ID 自动使用
+  本地离线 GO BP 基因集（`org.Hs.eg.db + GO.db`，`gene_set_source=bundled_go_bp_gene_sets`）；
+  g01–g50 演示 ID 继续使用内置演示集。可用 `go_bp` / `go_cc` / `go_mf` 指定 GO 本体，
+  或用 `demo` 强制演示集；`direction` 默认 `all`（上下调一起）。
+
 - 触发示例：富集、enrichment、pathway、通路、基因集、gmt、GO 分析
 - 输入：`de_result`（必需）、`gene_sets`（可选 GMT；省略时使用内置演示基因集）
 - 参数：`padj_cutoff`（默认 `0.05`）、`lfc_cutoff`（默认 `1.0`）、`direction`（`up`/`down`/`all`，默认 `up`）、`min_gene_set_size`（默认 `2`）、`max_gene_set_size`（默认 `500`）
 - 产出：`enrichment_result`（CSV）、`enrichment_summary`（JSON）、`enrichment_plot`（PNG）
 
 ### 6.5 `gsea_prerank` — 预排序 GSEA（fgsea）
+
+- 与 `enrichment_analysis` 相同：未提供 `gene_sets` 时 `gene_set_collection=auto` 会对真实
+  人源基因自动构建离线 GO BP 基因集（`bundled_go_bp_gene_sets`），演示 ID 继续用演示集。
+
 - 触发示例：GSEA、基因集富集、预排序、preranked
 - 输入：`de_result`（必需）、`gene_sets`（可选 GMT；省略时使用内置演示基因集）
 - 参数：`ranking_metric`（`signed_logp`/`logfc`，默认 `signed_logp`，即 `sign(logFC)*-log10(pvalue)`）、`min_gene_set_size`（默认 `2`）、`max_gene_set_size`（默认 `500`）、`padj_cutoff`（默认 `0.05`）

@@ -5,9 +5,10 @@ language: r
 description: >-
   Pre-ranked gene set enrichment analysis (GSEA) of a differential-expression
   result using fgsea: ranks all tested genes by signed statistical evidence and
-  tests gene sets from a GMT file (or the bundled demo sets). Use when the user
-  explicitly asks for GSEA / pre-ranked gene-set enrichment (directional,
-  threshold-free) instead of threshold-based ORA.
+  tests gene sets from a GMT file, or built-in human GO gene sets (GO BP/CC/MF
+  via org.Hs.eg.db/GO.db, offline) / bundled demo sets when omitted. Use when
+  the user explicitly asks for GSEA / pre-ranked gene-set enrichment
+  (directional, threshold-free) instead of threshold-based ORA.
 triggers:
   - gsea
   - 基因集富集
@@ -48,6 +49,11 @@ params:
       type: number
       default: 0.05
       description: "Adjusted p-value threshold for calling a pathway significant."
+    gene_set_collection:
+      type: string
+      enum: [auto, demo, go_bp, go_cc, go_mf]
+      default: auto
+      description: "When no GMT is supplied: auto falls back to bundled GO BP gene sets for human gene symbols (or demo sets for g01-style demo ids); demo/go_bp/go_cc/go_mf force a collection."
 outputs:
   - artifact: gsea_result
     kind: table
@@ -108,3 +114,10 @@ outputs:
 
 - 重复基因名按绝对排序分数保留最强的一条；无有效排序值的基因不参与检验。
 - 基因集与排序基因无交集时，该集合不参与检验。
+
+## 注意事项
+
+- 未提供 `gene_sets` 时，`gene_set_collection=auto` 会对真实人源基因符号自动使用本地
+  `org.Hs.eg.db + GO.db` 构建的 GO BP 基因集（`gene_set_source=bundled_go_bp_gene_sets`）；
+  g01–g50 风格的演示 ID 仍使用内置演示基因集（`bundled_demo_gene_sets`）。
+- 只有 `bundled_demo_gene_sets` 才需要提醒用户是演示数据；GO 来源不要称为演示基因集。

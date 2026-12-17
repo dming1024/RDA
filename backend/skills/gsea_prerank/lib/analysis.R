@@ -38,6 +38,70 @@
   writeLines(as.character(js), path, useBytes = TRUE)
 }
 
+
+.rda_go_gene_sets <- function(background, ontology, min_size, max_size) {
+  if (!requireNamespace("org.Hs.eg.db", quietly = TRUE) ||
+      !requireNamespace("GO.db", quietly = TRUE) ||
+      !requireNamespace("AnnotationDbi", quietly = TRUE)) {
+    return(NULL)
+  }
+  ontology <- toupper(as.character(ontology)[1])
+  if (!ontology %in% c("BP", "CC", "MF")) return(NULL)
+  bg <- unique(as.character(background))
+  bg <- bg[!is.na(bg) & nzchar(bg)]
+  if (!length(bg)) return(NULL)
+  m <- NULL
+  key_col <- NULL
+  for (kt in c("SYMBOL", "ENSEMBL", "ENTREZID", "ALIAS")) {
+    valid <- tryCatch(
+      intersect(bg, AnnotationDbi::keys(org.Hs.eg.db::org.Hs.eg.db, keytype = kt)),
+      error = function(e) character(0)
+    )
+    if (!length(valid)) next
+    cand <- tryCatch(suppressMessages(suppressWarnings(
+      AnnotationDbi::select(
+        org.Hs.eg.db::org.Hs.eg.db,
+        keys = valid,
+        columns = c("GO", "ONTOLOGY"),
+        keytype = kt
+      )
+    )), error = function(e) NULL)
+    if (!is.null(cand) && nrow(cand) &&
+        all(c(kt, "GO", "ONTOLOGY") %in% colnames(cand))) {
+      m <- cand
+      key_col <- kt
+      break
+    }
+  }
+  if (is.null(m) || is.null(key_col)) return(NULL)
+  m <- m[!is.na(m$GO) & !is.na(m$ONTOLOGY) & m$ONTOLOGY == ontology,
+         c(key_col, "GO"), drop = FALSE]
+  if (!nrow(m)) return(NULL)
+  colnames(m) <- c("GENE", "GO")
+  sets <- split(as.character(m$GENE), as.character(m$GO))
+  sets <- lapply(sets, unique)
+  keep <- vapply(sets, function(g) {
+    n <- length(g)
+    n >= min_size && n <= max_size
+  }, logical(1))
+  sets <- sets[keep]
+  if (!length(sets)) return(NULL)
+  ids <- names(sets)
+  terms <- tryCatch(suppressMessages(suppressWarnings(
+    AnnotationDbi::select(GO.db::GO.db, keys = ids, columns = "TERM", keytype = "GOID")
+  )), error = function(e) NULL)
+  term_map <- character(0)
+  if (!is.null(terms) && nrow(terms) && all(c("GOID", "TERM") %in% colnames(terms))) {
+    term_map <- stats::setNames(as.character(terms$TERM), as.character(terms$GOID))
+  }
+  labels <- vapply(ids, function(id) {
+    term <- term_map[[id]]
+    if (is.null(term) || is.na(term) || !nzchar(term)) id else paste0(id, " ", term)
+  }, character(1))
+  names(sets) <- make.unique(labels)
+  sets
+}
+
 .rda_read_gmt <- function(path) {
   lines <- readLines(path, warn = FALSE)
   lines <- lines[nzchar(trimws(lines))]
@@ -98,20 +162,43 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
   stats_vec <- stats_vec[!is.na(stats_vec) & is.finite(stats_vec)]
   if (length(stats_vec) < 2L) stop("fewer than 2 unique genes with valid scores")
 
-  if (!is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])) {
-    gmt_path <- .rda_resolve(inputs$gene_sets)
-    source_label <- basename(gmt_path)
-  } else {
-    gmt_path <- file.path(Sys.getenv("RDA_SKILL_DIR"), "resources", "demo_pathways.gmt")
-    source_label <- "bundled_demo_gene_sets"
-  }
-  if (!file.exists(gmt_path)) stop(sprintf("gene set GMT not found: %s", gmt_path))
-  gene_sets <- .rda_read_gmt(gmt_path)
-  if (!length(gene_sets)) stop("gene set file contained no valid GMT entries")
-
   min_size <- as.integer(params$min_gene_set_size)[1]
   max_size <- as.integer(params$max_gene_set_size)[1]
   padj_cut <- as.numeric(params$padj_cutoff)[1]
+
+  collection <- tolower(as.character(params$gene_set_collection)[1])
+  if (is.na(collection) || !nzchar(collection)) collection <- "auto"
+  demo_path <- file.path(Sys.getenv("RDA_SKILL_DIR"), "resources", "demo_pathways.gmt")
+  if (!is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])) {
+    gmt_path <- .rda_resolve(inputs$gene_sets)
+    source_label <- basename(gmt_path)
+    if (!file.exists(gmt_path)) stop(sprintf("gene set GMT not found: %s", gmt_path))
+    gene_sets <- .rda_read_gmt(gmt_path)
+  } else if (collection %in% c("go_bp", "go_cc", "go_mf")) {
+    ontology <- toupper(sub("go_", "", collection))
+    gene_sets <- .rda_go_gene_sets(names(stats_vec), ontology, min_size, max_size)
+    source_label <- paste0("bundled_", collection, "_gene_sets")
+    if (is.null(gene_sets) || !length(gene_sets)) {
+      stop(sprintf("cannot build offline GO %s gene sets (need org.Hs.eg.db, GO.db, AnnotationDbi)", ontology))
+    }
+  } else if (collection == "demo") {
+    if (!file.exists(demo_path)) stop(sprintf("gene set GMT not found: %s", demo_path))
+    gene_sets <- .rda_read_gmt(demo_path)
+    source_label <- "bundled_demo_gene_sets"
+  } else {
+    if (!file.exists(demo_path)) stop(sprintf("gene set GMT not found: %s", demo_path))
+    gene_sets <- .rda_read_gmt(demo_path)
+    source_label <- "bundled_demo_gene_sets"
+    demo_genes <- unique(unlist(gene_sets, use.names = FALSE))
+    if (length(intersect(demo_genes, names(stats_vec))) < 2L) {
+      go_sets <- .rda_go_gene_sets(names(stats_vec), "BP", min_size, max_size)
+      if (!is.null(go_sets) && length(go_sets)) {
+        gene_sets <- go_sets
+        source_label <- "bundled_go_bp_gene_sets"
+      }
+    }
+  }
+  if (!length(gene_sets)) stop("gene set file contained no valid GMT entries")
 
   sets_filtered <- lapply(gene_sets, function(g) intersect(unique(g), names(stats_vec)))
   sets_filtered <- sets_filtered[vapply(sets_filtered, length, integer(1)) > 0L]
