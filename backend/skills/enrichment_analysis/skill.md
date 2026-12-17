@@ -26,9 +26,11 @@ inputs:
   properties:
     de_result:
       type: file
+      format: profile:de_result_table
       description: "DE result table with columns gene, logFC, pvalue, padj (e.g. differential_expression artifact de_result)."
     gene_sets:
       type: file
+      format: profile:gmt
       description: "Optional GMT file (tab-separated: set name, description, genes...). Omit to use bundled demo sets."
 params:
   properties:

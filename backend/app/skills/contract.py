@@ -49,6 +49,8 @@ class InputSpec:
     key: str
     required: bool
     description: str | None = None
+    format: str | None = None
+    schema: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -250,11 +252,25 @@ def _parse_inputs(raw: Any) -> dict[str, InputSpec]:
     unknown = required - set(properties)
     if unknown:
         raise SkillContractError(f"inputs.required references unknown keys: {sorted(unknown)}")
-    return {
-        key: InputSpec(key=key, required=key in required,
-                       description=spec.get("description") if isinstance(spec, dict) else None)
-        for key, spec in properties.items()
-    }
+    parsed: dict[str, InputSpec] = {}
+    for key, spec in properties.items():
+        if not isinstance(spec, dict):
+            parsed[key] = InputSpec(key=key, required=key in required)
+            continue
+        fmt = spec.get("format")
+        if fmt is not None and not isinstance(fmt, str):
+            raise SkillContractError(f"input {key!r} format must be a string")
+        schema = spec.get("schema") or spec.get("profile") or {}
+        if not isinstance(schema, dict):
+            raise SkillContractError(f"input {key!r} schema must be a mapping")
+        parsed[key] = InputSpec(
+            key=key,
+            required=key in required,
+            description=spec.get("description"),
+            format=fmt.strip() if isinstance(fmt, str) and fmt.strip() else None,
+            schema=dict(schema),
+        )
+    return parsed
 
 
 def _parse_outputs(raw: Any) -> tuple[OutputSpec, ...]:

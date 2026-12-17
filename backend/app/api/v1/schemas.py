@@ -137,6 +137,7 @@ class ProposalOut(BaseModel):
     inputs: dict[str, str]
     params: dict[str, Any]
     defaults_applied: list[str] = []
+    adaptation: list[dict[str, Any]] = []
 
 
 class ChatResponse(BaseModel):

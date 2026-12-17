@@ -299,7 +299,40 @@ g02,-2.85,4e-05,8e-05
 
 所有状态（项目上下文、对话、待确认提案）持久化在 SQLite，重启服务后仍可继续之前的对话与确认。
 
-### 5.3 项目文件 API 自动发现
+### 5.3 输入格式自适应（已内置）
+
+技能可以在 `skill.md` 的 inputs 中声明机器可读的输入档，例如：
+
+```yaml
+inputs:
+  properties:
+    counts:
+      type: file
+      format: profile:counts_matrix
+      description: "Matrix with genes as rows (first column = gene id) and samples as columns."
+    group:
+      type: file
+      format: profile:sample_group_table
+```
+
+执行前 RDA 会做确定性 pre-flight 体检与必要适配（原文件保持不变）：
+
+- **counts**：自动识别转置矩阵（行=样本、列=基因）并转置；清理空行；重复基因按行求和；
+  缺失/重复样本名或非数值内容给出诊断。
+- **group**：识别 `sample`/`group` 的同义列名（如 `Sample ID`/`Condition`）、两列无标准表头、
+  宽表指示矩阵（行=分组、列=样本，0/1 或 true 标记）；只保留 sample/group 两列并清理空白。
+- **样本对齐**：counts 列名与 group 样本名做去空白/大小写匹配；样本集合不一致时仅保留
+  共同样本（提案中列明移除项）；无法匹配则阻断。
+- **de_result**：标准化 `gene, logFC, pvalue, padj` 列名（支持 `log2FoldChange`、`FDR`、
+  `adj.P.Val` 等别名）与列顺序。
+- 适配产物写入项目工作区 `workspaces/<project>/normalized/<skill>/<task>/<input>.csv`，
+  作为 `normalized:<input>` artifact 记录并在提案中展示“输入适配”步骤；复检必须通过目标
+  输入档才会生成待确认提案。
+- 无法自动修复（如非数值 counts、缺少分组信息、样本无法对齐）时会以追问形式返回诊断说明。
+- LLM 可用时，对确定性规则无法修复但格式合法的输入，LLM 可从固定适配算子目录中提出声明式
+  JSON 计划（不写自由代码），计划执行后仍需通过确定性复检；不会修改原始数据文件。
+
+### 5.4 项目文件 API 自动发现
 
 `GET /api/v1/projects/<id>/files` 会扫描项目 `data_root`，返回每个文件的 `role`
 （如 `counts`、`group`、`gene_sets`、`de_result` 等）、列名与格式；对话时可直接提及文件名

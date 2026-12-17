@@ -26,9 +26,11 @@ inputs:
   properties:
     counts:
       type: file
+      format: profile:counts_matrix
       description: "Matrix with genes as rows (first column = gene id) and samples as columns."
     group:
       type: file
+      format: profile:sample_group_table
       description: "Table with columns sample, group (one row per sample)."
 params:
   properties:

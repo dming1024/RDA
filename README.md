@@ -6,6 +6,7 @@
 - **详细使用说明**：`docs/USAGE.md`（安装配置、网页/CLI/API、内置技能、持续分析流程、自定义技能开发、故障排查）
 - 架构设计：`project.md`（v3 完整设计）、`docs/superpowers/specs/2026-11-30-rda-m3-design.md`
 - 计划：`docs/superpowers/plans/2026-11-30-rda-m0-foundation.md`、`2026-11-30-rda-m3-interview.md`
+- 后续开发计划（暂缓特性）：`docs/BACKLOG.md`（含多步骤工作流 / DAG 编排设计草案）
 
 ## 结构
 
@@ -13,7 +14,9 @@
   - `app/agent/` 对话编排：`llm.py`（LLM provider）、`rules.py`（无 LLM 规则抽取）、
     `planner.py`（意图/技能规划）、`context.py`（参数就绪度）、`memory.py`（项目级持久记忆）、
     `interpret.py`（结果解读）、`project_chat.py`（项目级持续分析状态机）。
-  - `app/execution/` 执行引擎：路径白名单、项目文件发现、技能 runner、执行记录服务。
+  - `app/execution/` 执行引擎：路径白名单、项目文件发现、技能 runner、执行记录服务，
+    以及输入体检与确定性适配层（`preflight.py` 按 skill.md 的 `format: profile:*` 校验/诊断输入，
+    `adapters.py` 执行声明式变换计划并生成规范化副本）。
   - `skills/` 内置技能：`differential_expression`、`explore_data`、`visualize_de`、`enrichment_analysis`、`gsea_prerank`、`sample_clustering`、`geo_series_matrix_extract`。
 - `frontend/` Vite + React + TS 工作台：项目与数据文件、持续对话、提案确认/取消、
   上下文记忆、任务、产物下载。
@@ -163,6 +166,12 @@ curl -X POST http://127.0.0.1:8000/api/v1/tasks/<task_id>/execute \
 - 项目级对话已完成：意图识别（LLM/规则双通道、LLM 故障降级）、项目文件发现、
   参数继承与就绪度检查、追问、显式确认/取消、产物记录、项目级持久记忆与重启恢复、
   结果解读（LLM/模板降级）。
+- 输入自适配已完成（确定性优先）：技能输入声明 `format: profile:*`，执行前做 pre-flight
+  体检（方向/转置、分隔符、列名、样本对齐、重复/空值等）；可修复时自动生成声明式适配计划，
+  在项目 `normalized/` 工作区生成规范化副本（原文件只读不改，记录 artifact 与 provenance），
+  复检通过后再进入技能提案/执行；无法修复或存在语义歧义时返回诊断并转追问。LLM 可用时可
+  从固定适配算子目录中提出声明式计划，但同样必须通过确定性复检才会被采用；尚不支持 LLM
+  自由生成预处理代码（Tier 2 见 `docs/BACKLOG.md`）。
 - 内置 7 个技能均以真实 `Rscript` 端到端测试覆盖；依赖限于本机已安装的 R 包
   （`DESeq2` 在当前宿主缺失，走 edgeR/limma 路径）。
 - 会话内确认**不是**不可篡改审批：执行**未**写入 `Execution`/`ApprovalRecord`，

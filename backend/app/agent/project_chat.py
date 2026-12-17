@@ -61,7 +61,7 @@ from app.agent.rules import (
     rule_project_extraction,
 )
 from app.core.config import Settings
-from app.db.models import Project, ProjectMessage, Task
+from app.db.models import Artifact, Project, ProjectMessage, ProvenanceRecord, Task
 from app.execution.discovery import (
     discover_project_files,
     find_mentioned_file,
@@ -73,6 +73,7 @@ from app.execution.paths import (
     ensure_allowed_files,
     path_is_allowed,
 )
+from app.execution.preflight import prepare_input_adaptation
 from app.execution.runner import ExecutionError
 from app.execution.service import ExecutionOutcome, execute_and_record
 from app.skills.contract import (
@@ -243,21 +244,182 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
         lines.append("- （全部使用默认值）")
     if proposal["defaults_applied"]:
         lines.append("默认项：" + "、".join(proposal["defaults_applied"]))
+    adaptation = proposal.get("adaptation") or []
+    if adaptation:
+        lines.append("输入适配（原文件保持不变，将使用规范化副本）：")
+        for rec in adaptation:
+            labels = "、".join(
+                _ADAPT_OP_LABELS.get(op.get("op"), str(op.get("op")))
+                for op in rec.get("ops") or []
+            )
+            lines.append(
+                f"- {rec['input']}: {Path(rec['source']).name} → "
+                f"{Path(rec['output']).name}（{labels}）"
+            )
     lines.append("确认无误请回复“确认/运行”，或点击确认按钮。")
     return "\n".join(lines)
 
 
+_ADAPT_OP_LABELS = {
+    "transpose_table": "转置矩阵",
+    "rename_columns": "重命名列",
+    "rename_first_column": "重命名首列",
+    "select_columns": "选择列",
+    "reorder_columns": "调整列顺序",
+    "drop_blank_rows": "丢弃空行",
+    "trim_values": "清理空白",
+    "rename_column_values": "标准化列值",
+    "filter_rows": "过滤行",
+    "dedupe_first_column_sum": "合并重复基因",
+    "melt_group_indicator": "宽表转长表",
+}
+
+
+def _adapt_inputs_if_needed(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    readiness,
+    roots: list[str],
+    trusted: set[str],
+    settings: Settings,
+    notes: list[str],
+    provider: LLMProvider | None = None,
+):
+    """Profile inputs against declared formats and adapt if needed.
+
+    Returns ``(readiness, adaptation_records, blocked_question)``.  Adapted
+    files are written to the project normalized workspace, recorded as
+    artifacts/provenance, and bound into task context; original files are
+    never modified.
+    """
+    if not readiness.ready or not readiness.inputs:
+        return readiness, None, None
+    out_dir = (
+        Path(settings.data_dir) / "workspaces" / project.id
+        / "normalized" / contract.name / task.id
+    )
+    result = prepare_input_adaptation(
+        contract, readiness.inputs, out_dir, provider=provider
+    )
+    if result["status"] == "ok":
+        return readiness, None, None
+    if result["status"] == "blocked":
+        return readiness, result.get("records") or None, result.get("question") or (
+            "输入数据无法自动适配为技能要求的格式。"
+        )
+
+    records = result["records"]
+    if result.get("llm_planned"):
+        notes.append("LLM composed input adaptation plan (validated by pre-flight)")
+    required = set(required_keys(contract))
+    for rec in records:
+        key = rec["input"]
+        source = readiness.inputs[key]
+        label = "/".join(
+            _ADAPT_OP_LABELS.get(op.get("op"), str(op.get("op")))
+            for op in rec.get("ops") or []
+        )
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=key,
+            value=rec["output"],
+            status="file_verified",
+            source="adaptation",
+            evidence=f"adapted from {source} via {label}",
+            is_required=key in required,
+        )
+        out_path = Path(rec["output"])
+        db.add(
+            Artifact(
+                task_id=task.id,
+                kind="table",
+                path=str(out_path),
+                sha256=rec["output_sha256"],
+                size_bytes=out_path.stat().st_size,
+                meta_json={
+                    "artifact": f"normalized:{key}",
+                    "source": "adaptation",
+                    "skill": contract.name,
+                    "input_key": key,
+                    "original_path": rec["source"],
+                    "original_sha256": rec["source_sha256"],
+                    "ops": rec.get("ops") or [],
+                },
+            )
+        )
+        db.add(
+            ProvenanceRecord(
+                task_id=task.id,
+                record_type="input_adaptation",
+                payload_json=rec,
+            )
+        )
+        note_text = (
+            f"adapted input {key}: {Path(source).name} -> {out_path.name} "
+            f"({label})"
+        )
+        if note_text not in notes:
+            notes.append(note_text)
+    db.flush()
+    trusted_after = set(trusted) | {rec["output"] for rec in records}
+    ctx_map = get_context_map(db, task.id)
+    readiness_after = compute_readiness(
+        contract, ctx_map, roots, trusted_paths=trusted_after
+    )
+    _maybe_infer_expression_type(
+        db,
+        task=task,
+        contract=contract,
+        roots=roots,
+        trusted=trusted_after,
+        notes=notes,
+    )
+    ctx_map = get_context_map(db, task.id)
+    readiness_after = compute_readiness(
+        contract, ctx_map, roots, trusted_paths=trusted_after
+    )
+    return readiness_after, records, None
+
+
 def _proposal_from_context(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
     contract: SkillContract,
     ctx_map,
     roots: list[str],
     trusted: set[str],
+    settings: Settings,
+    notes: list[str],
+    provider: LLMProvider | None = None,
 ):
     readiness = compute_readiness(
         contract, ctx_map, roots, trusted_paths=trusted
     )
+    adaptation = None
+    blocked_question = None
+    if readiness.ready:
+        readiness, adaptation, blocked_question = _adapt_inputs_if_needed(
+            db,
+            project=project,
+            task=task,
+            contract=contract,
+            readiness=readiness,
+            roots=roots,
+            trusted=trusted,
+            settings=settings,
+            notes=notes,
+            provider=provider,
+        )
     proposal = build_proposal(contract, readiness) if readiness.ready else None
-    return readiness, proposal
+    if proposal is not None and adaptation:
+        proposal["adaptation"] = adaptation
+    return readiness, proposal, blocked_question
 
 
 def _run_artifacts_payload(outcome: ExecutionOutcome) -> list[dict[str, Any]]:
@@ -1095,6 +1257,7 @@ def _resume_task_after_data_root(
     path_prefix: str,
     note: str | None,
     provider: LLMProvider | None = None,
+    settings: Settings | None = None,
 ) -> ProjectChatResult:
     """Continue a pending task once the user confirms the data directory."""
     task = db.get(Task, pending["task_id"])
@@ -1204,11 +1367,60 @@ def _resume_task_after_data_root(
         notes=notes,
     )
     ctx_map = get_context_map(db, task.id)
-    readiness = compute_readiness(contract, ctx_map, roots, trusted_paths=trusted)
+    result_settings = settings
+    if result_settings is None:
+        try:
+            from app.core.config import get_settings
+
+            result_settings = get_settings()
+        except Exception:  # pragma: no cover - defensive
+            result_settings = None
+    if result_settings is not None:
+        readiness, proposal, adaptation_blocked = _proposal_from_context(
+            db,
+            project=project,
+            task=task,
+            contract=contract,
+            ctx_map=ctx_map,
+            roots=roots,
+            trusted=trusted,
+            settings=result_settings,
+            notes=notes,
+            provider=provider,
+        )
+    else:
+        readiness = compute_readiness(contract, ctx_map, roots, trusted_paths=trusted)
+        proposal = build_proposal(contract, readiness) if readiness.ready else None
+        adaptation_blocked = None
     note_text = _join_notes(*notes)
 
-    if readiness.ready:
-        proposal = build_proposal(contract, readiness)
+    if adaptation_blocked:
+        task.state = "interview"
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="question",
+            content=path_prefix + adaptation_blocked,
+            payload={"missing_fields": [], "adaptation_blocked": True},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent="run_analysis",
+            action="message",
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            missing_fields=[],
+            question=path_prefix + adaptation_blocked,
+            context=list_project_context(db, project.id),
+            note=note_text,
+        )
+
+    if readiness.ready and proposal is not None:
         task.state = "awaiting_execution_approval"
         upsert_project_field(
             db,
@@ -1438,6 +1650,7 @@ def handle_project_chat(
                             if llm is None or isinstance(llm, DisabledProvider)
                             else llm
                         ),
+                        settings=settings,
                     )
                 file_names = [f["name"] for f in files]
                 if file_names:
@@ -2069,8 +2282,62 @@ def handle_project_chat(
         notes=notes,
     )
     ctx_map = get_context_map(db, task.id)
-    readiness, proposal = _proposal_from_context(contract, ctx_map, roots, trusted)
+    readiness, proposal, adaptation_blocked = _proposal_from_context(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        ctx_map=ctx_map,
+        roots=roots,
+        trusted=trusted,
+        settings=settings,
+        notes=notes,
+        provider=provider,
+    )
     note = _join_notes(*notes)
+
+    if adaptation_blocked:
+        task.state = "interview"
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_task_id",
+            value=task.id,
+            status="user_confirmed",
+            source="agent",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_skill",
+            value=contract.name,
+            status="user_confirmed",
+            source="agent",
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="question",
+            content=adaptation_blocked,
+            payload={"missing_fields": [], "adaptation_blocked": True},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent=extraction.intent,
+            action=action,
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            missing_fields=[],
+            question=adaptation_blocked,
+            context=list_project_context(db, project.id),
+            degraded=extraction.degraded,
+            note=note,
+        )
 
     if readiness.ready and proposal is not None:
         task.state = "awaiting_execution_approval"

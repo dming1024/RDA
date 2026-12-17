@@ -31,9 +31,11 @@ inputs:
   properties:
     series_matrix:
       type: file
+      format: profile:series_matrix
       description: "GEO series matrix text file (.txt or .txt.gz) with !Sample_* metadata lines and an expression table between !series_matrix_table_begin and !series_matrix_table_end."
     annotation:
       type: file
+      format: profile:sample_group_table
       description: "Optional sample-to-group annotation table (CSV/TSV): either columns sample,group, or exactly two columns (sample id, group). Sample ids are matched to matrix columns (GSM) first, then to !Sample_title."
 params:
   properties:
