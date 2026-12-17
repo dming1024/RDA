@@ -58,6 +58,31 @@ def deterministic_summary(
             f"检验 {s.get('n_pathways_tested')} 个基因集，显著 "
             f"{s.get('n_significant_pathways')} 个；最显著通路：{s.get('top_pathway')}。"
         )
+    elif skill == "geo_series_matrix_extract":
+        grp = s.get("group") if isinstance(s.get("group"), dict) else {}
+        expr = s.get("expression") if isinstance(s.get("expression"), dict) else {}
+        fields = s.get("fields") or []
+        field_names = "、".join(
+            f"{f.get('field')}({f.get('n_distinct')}类)"
+            for f in fields
+            if isinstance(f, dict)
+        ) or "（无）"
+        warnings = s.get("warnings") or []
+        if grp.get("present"):
+            group_text = (
+                f"已按 {grp.get('source')}"
+                + (f"={grp.get('field')}" if grp.get("field") else "")
+                + f" 生成分组表，{grp.get('n_groups')} 组。"
+            )
+        else:
+            group_text = "尚未生成分组表（需要指定 group_field 或提供 annotation）。"
+        text = (
+            f"GEO series matrix 拆分完成：{s.get('n_features')} 个特征 × "
+            f"{s.get('n_samples')} 个样本，characteristics 字段 {s.get('n_fields')} 个："
+            f"{field_names}；表达值范围 {expr.get('min')}–{expr.get('max')}，"
+            f"提示：{expr.get('hint')}。{group_text}"
+            f"警告 {len(warnings) if isinstance(warnings, list) else 0} 条。"
+        )
     elif skill == "sample_clustering":
         warnings = s.get("warnings") or []
         text = (

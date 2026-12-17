@@ -14,7 +14,7 @@
     `planner.py`（意图/技能规划）、`context.py`（参数就绪度）、`memory.py`（项目级持久记忆）、
     `interpret.py`（结果解读）、`project_chat.py`（项目级持续分析状态机）。
   - `app/execution/` 执行引擎：路径白名单、项目文件发现、技能 runner、执行记录服务。
-  - `skills/` 内置技能：`differential_expression`、`explore_data`、`visualize_de`、`enrichment_analysis`、`gsea_prerank`、`sample_clustering`。
+  - `skills/` 内置技能：`differential_expression`、`explore_data`、`visualize_de`、`enrichment_analysis`、`gsea_prerank`、`sample_clustering`、`geo_series_matrix_extract`。
 - `frontend/` Vite + React + TS 工作台：项目与数据文件、持续对话、提案确认/取消、
   上下文记忆、任务、产物下载。
 - `runtime/` R 执行引擎镜像。
@@ -163,7 +163,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/tasks/<task_id>/execute \
 - 项目级对话已完成：意图识别（LLM/规则双通道、LLM 故障降级）、项目文件发现、
   参数继承与就绪度检查、追问、显式确认/取消、产物记录、项目级持久记忆与重启恢复、
   结果解读（LLM/模板降级）。
-- 内置 6 个技能均以真实 `Rscript` 端到端测试覆盖；依赖限于本机已安装的 R 包
+- 内置 7 个技能均以真实 `Rscript` 端到端测试覆盖；依赖限于本机已安装的 R 包
   （`DESeq2` 在当前宿主缺失，走 edgeR/limma 路径）。
 - 会话内确认**不是**不可篡改审批：执行**未**写入 `Execution`/`ApprovalRecord`，
   仅记录 `Artifact` 与 `ProvenanceRecord`（`confirmed_by=user_turn`）；审批/执行记录
@@ -172,4 +172,4 @@ curl -X POST http://127.0.0.1:8000/api/v1/tasks/<task_id>/execute \
 - R 运行时尚未生成 `renv.lock`，分析环境**尚不可复现**。
 - R 运行时镜像构建在当前环境因无法访问 Docker Hub 而**未通过**（见 `runtime/README.md`）。
 - 健康检查只表示服务在线，**不代表分析结果可信**。
-- 测试：后端 161 项通过（`cd backend && .venv/bin/python -m pytest -q`）；前端 `tsc && vite build` 通过。
+- 测试：后端 174 项通过（`cd backend && .venv/bin/python -m pytest -q`）；前端 `tsc && vite build` 通过。

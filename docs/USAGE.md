@@ -359,6 +359,14 @@ schema（列名/数值类型/JSON required_keys/figure 非空）才会记录为 
 - 参数：`top_variable_genes`（默认 `500`）、`n_clusters`（默认 `2`）、`linkage`（`average`/`complete`/`ward.D2`，默认 `average`）
 - 产出：`sample_correlation`（样本相关矩阵 CSV）、`sample_clusters`（CSV：`sample,group,cluster`）、`clustering_summary`（JSON）、`correlation_heatmap`（PNG）
 
+### 6.7 `geo_series_matrix_extract` — GEO series matrix 确定性拆分
+- 触发示例：series_matrix、GEO 数据、解析 GEO、拆分/拆表/拆解、提取表达矩阵
+- 输入：`series_matrix`（必需，`.txt`/`.txt.gz`）、`annotation`（可选，两列样本-分组注释表，列名 `sample,group` 或恰好两列）
+- 参数：`group_field`（可选 string，`!Sample_characteristics_ch1` 的字段名；不提供则不猜分组，只输出字段摘要）
+- 产出：`counts`（`outputs/expression_matrix.csv`，第一列 `ID_REF`）、`sample_metadata`（CSV）、`characteristics_fields`（字段摘要 CSV）、`group`（可选，仅在提供 `group_field` 或 `annotation` 时生成）、`extract_summary`（JSON）
+- 说明：只做格式解析与校验，不做归一化/探针映射；`counts` 与 `group` 产物可被下游 `explore_data` / `differential_expression` 按逻辑名自动继承。
+- 续接：拆分完成且已生成 `group` 产物时，会自动为 `differential_expression` 准备待确认的后续任务（预填 `counts`/`group` 产物路径；若表达值不是非负整数，则推断 `expression_type=other` 并在提案中列出）；用户仍需给出 `contrast`（如“比较 A 和 B”，组名可含 `/`、`+`）并显式确认后才会执行。
+
 ---
 
 ## 7. 添加自定义技能
@@ -455,7 +463,7 @@ validation:
 - `triggers`：无 LLM 规则模式的关键词列表；也参与日志/调试
 - `entrypoint.file` / `entrypoint.call`：相对技能目录的脚本文件与入口函数名
 - `inputs` / `params`：`required` 列表 + `properties`（`type`：string/number/integer/boolean；参数支持 `enum`、`pattern`、`default`、`description`）
-- `outputs`：每个产物的 `artifact`（逻辑名）、`kind`（`table`/`figure`/`report`/`log`/`other`）、`path`（相对 workspace 的输出路径，不可 `..` 或绝对路径）及 `schema`（table 的 `columns`/`types`；report JSON 的 `required_keys`）
+- `outputs`：每个产物的 `artifact`（逻辑名）、`kind`（`table`/`figure`/`report`/`log`/`other`）、`path`（相对 workspace 的输出路径，不可 `..` 或绝对路径）及 `schema`（table 的 `columns`/`types`；report JSON 的 `required_keys`）；可选产物加 `required: false`（缺省时跳过，存在时仍按 schema 校验）
 - `dependencies` / `validation`：可选元数据
 
 旧格式 `skill.yaml` 仍兼容（无 Markdown 正文），但建议统一使用 `skill.md`。

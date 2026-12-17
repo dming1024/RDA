@@ -22,6 +22,7 @@ from app.execution.paths import path_is_allowed
 from app.skills.contract import SkillContract
 
 _TABULAR_SUFFIXES = {".csv", ".tsv", ".txt"}
+_COMPRESSED_TABULAR_SUFFIXES = {".csv.gz", ".tsv.gz", ".txt.gz"}
 _MAX_FILES = 200
 _MAX_DEPTH = 3
 
@@ -45,8 +46,10 @@ def _schema_role(columns: list[str]) -> str | None:
 
 def _guess_role(name: str, suffix: str, columns: list[str] | None = None) -> str:
     lower = name.lower()
-    if suffix == ".gmt":
+    if suffix == ".gmt" or lower.endswith(".gmt.gz"):
         return "gene_sets"
+    if "series_matrix" in lower or "series matrix" in lower:
+        return "series_matrix"
     if any(token in lower for token in ("de_result", "de_result.csv", "_de.", "deg", "diff")):
         return "de_result"
     schema_role = _schema_role(columns or [])
@@ -59,10 +62,24 @@ def _guess_role(name: str, suffix: str, columns: list[str] | None = None) -> str
     return "input"
 
 
+def _effective_suffix(name: str) -> str:
+    lower = name.lower()
+    for suffix in _COMPRESSED_TABULAR_SUFFIXES:
+        if lower.endswith(suffix):
+            return suffix
+    return Path(lower).suffix
+
+
 def _read_header(path: Path) -> list[str]:
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            line = fh.readline().strip()
+        if path.name.lower().endswith(".gz"):
+            import gzip
+
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                line = fh.readline().strip()
+        else:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                line = fh.readline().strip()
     except OSError:
         return []
     if not line:
@@ -117,11 +134,20 @@ def scan_project_files(
                 continue
             if not child.is_file():
                 continue
-            suffix = child.suffix.lower()
-            if suffix not in _TABULAR_SUFFIXES | {".gmt", ".rds", ".h5ad", ".xlsx"}:
+            suffix = _effective_suffix(child.name)
+            allowed = (
+                _TABULAR_SUFFIXES
+                | _COMPRESSED_TABULAR_SUFFIXES
+                | {".gmt", ".rds", ".h5ad", ".xlsx"}
+            )
+            if suffix not in allowed:
                 continue
             rel = child.relative_to(root).as_posix()
-            header = _read_header(child) if suffix in _TABULAR_SUFFIXES else []
+            header = (
+                _read_header(child)
+                if suffix in _TABULAR_SUFFIXES | _COMPRESSED_TABULAR_SUFFIXES
+                else []
+            )
             results.append(
                 {
                     "path": str(child.resolve()),
@@ -180,6 +206,10 @@ def _hints_for_input(contract: SkillContract, key: str) -> tuple[str, ...]:
         return ("de_result", "diff", "deg", "_de", "result")
     if key == "gene_sets":
         return ("pathway", "geneset", "gene_set", "hallmark", "go")
+    if key == "series_matrix":
+        return ("series_matrix", "series matrix", "gse", "geo")
+    if key == "annotation":
+        return ("annotation", "subtype", "group", "sample", "meta", "pheno")
     return (key.lower(),)
 
 
@@ -198,6 +228,10 @@ def match_inputs_from_files(
         for item in remaining:
             name = item["name"].lower()
             rel = item["rel_path"].lower()
+            if input_key == "annotation" and not any(
+                tok in name for tok in ("annot", "subtype", "clinical")
+            ):
+                continue
             score = 0
             if item["role"] == input_key:
                 score += 5
@@ -224,6 +258,10 @@ def match_inputs_from_files(
                 cols = {c.lower() for c in item["columns"]}
                 if {"gene", "logfc", "padj"} <= cols:
                     score += 6
+            if input_key == "series_matrix" and "series_matrix" in name:
+                score += 6
+            if input_key == "series_matrix" and item["role"] == "series_matrix":
+                score += 5
             if score > best_score and score > 0:
                 best_score = score
                 best = item

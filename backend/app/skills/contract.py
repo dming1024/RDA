@@ -57,6 +57,7 @@ class OutputSpec:
     kind: str
     path: str
     schema: dict[str, Any] = field(default_factory=dict)
+    required: bool = True
 
 
 @dataclass(frozen=True)
@@ -274,12 +275,18 @@ def _parse_outputs(raw: Any) -> tuple[OutputSpec, ...]:
             raise SkillContractError(f"duplicate output artifact: {artifact}")
         seen.add(artifact)
         _check_relative_path(str(item["path"]))
+        required = item.get("required", True)
+        if not isinstance(required, bool):
+            raise SkillContractError(
+                f"output {artifact!r} required must be a boolean"
+            )
         specs.append(
             OutputSpec(
                 artifact=artifact,
                 kind=kind,
                 path=str(item["path"]),
                 schema=dict(item.get("schema") or {}),
+                required=required,
             )
         )
     return tuple(specs)
@@ -354,6 +361,8 @@ def validate_outputs(contract: SkillContract, workspace: str | Path) -> list[Art
             errors.append(f"{out.artifact}: path escapes workspace: {out.path}")
             continue
         if not path.is_file():
+            if not out.required:
+                continue
             errors.append(f"{out.artifact}: missing output file {out.path}")
             continue
         size = path.stat().st_size

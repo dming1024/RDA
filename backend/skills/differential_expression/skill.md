@@ -36,7 +36,7 @@ params:
   properties:
     contrast:
       type: string
-      pattern: '^[A-Za-z0-9_.-]+_vs_[A-Za-z0-9_.-]+$'
+      pattern: '^[A-Za-z0-9_.+/-]+_vs_[A-Za-z0-9_.+/-]+$'
       description: "A_vs_B; logFC > 0 means A up relative to B."
     method:
       type: string

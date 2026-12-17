@@ -88,6 +88,15 @@ _PATH_TOKEN_RE = re.compile(
     r"(?<![\w.:/])(?:~|/)[^\s,;'\"()\[\]{}<>，。、；：！？]+"
 )
 _DATA_FILE_SUFFIXES = {".csv", ".tsv", ".txt", ".gmt", ".rds", ".h5ad", ".xlsx"}
+_DATA_FILE_GZ_SUFFIXES = (".csv.gz", ".tsv.gz", ".txt.gz", ".gmt.gz")
+
+
+def _looks_like_data_file(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        path.suffix.lower() in _DATA_FILE_SUFFIXES
+        or name.endswith(_DATA_FILE_GZ_SUFFIXES)
+    )
 _DATA_ROOT_FILLER_WORDS = (
     "我的", "数据", "存放", "存储", "目录", "路径", "文件夹", "放在", "位于",
     "改到", "改为", "换成", "更新为", "确认", "使用", "请用", "请", "以上",
@@ -120,7 +129,7 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
         if path.is_file():
             # A user-supplied data file path implies its containing directory
             # is the data storage directory (e.g. an existing DE result table).
-            if path.suffix.lower() in _DATA_FILE_SUFFIXES:
+            if _looks_like_data_file(path):
                 return DataRootCandidate(
                     raw=raw,
                     resolved=str(path.parent.resolve()),
@@ -129,7 +138,7 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
             continue
         if path.is_dir():
             return DataRootCandidate(raw=raw, resolved=resolved, is_dir=True)
-        if path.suffix.lower() in _DATA_FILE_SUFFIXES:
+        if _looks_like_data_file(path):
             continue
         if invalid is None:
             invalid = DataRootCandidate(raw=raw, resolved=resolved, is_dir=False)
@@ -505,9 +514,25 @@ def _inherit_project_context(
         if key in ctx_map:
             continue
         mem_row = memory_ctx.get(f"param:{key}")
-        if mem_row is None:
+        if mem_row is not None:
+            value = (mem_row.value_json or {}).get("value")
+            if value is None or not _param_ok(spec, value):
+                continue
+            upsert_field(
+                db,
+                task_id=task.id,
+                key=key,
+                value=value,
+                status="user_confirmed",
+                source="project_context",
+                evidence="inherited from project context",
+                is_required=key in required,
+            )
             continue
-        value = (mem_row.value_json or {}).get("value")
+        sug_row = memory_ctx.get(f"suggested_param:{key}")
+        if sug_row is None:
+            continue
+        value = (sug_row.value_json or {}).get("value")
         if value is None or not _param_ok(spec, value):
             continue
         upsert_field(
@@ -515,11 +540,23 @@ def _inherit_project_context(
             task_id=task.id,
             key=key,
             value=value,
-            status="user_confirmed",
-            source="project_context",
-            evidence="inherited from project context",
+            status="agent_inferred",
+            source="upstream_summary",
+            evidence="inferred from upstream summary; confirm in proposal",
             is_required=key in required,
         )
+        notes.append(
+            f"inferred {key}={value} from upstream summary (confirm in proposal)"
+        )
+
+    for key, row in get_context_map(db, task.id).items():
+        if row.source == "upstream_summary" and row.status == "agent_inferred":
+            value = (row.value_json or {}).get("value")
+            note_text = (
+                f"inferred {key}={value} from upstream summary (confirm in proposal)"
+            )
+            if note_text not in notes:
+                notes.append(note_text)
 
 
 def _cancel_pending(db: Session, project_id: str, pending: dict[str, Any] | None) -> None:
@@ -529,6 +566,141 @@ def _cancel_pending(db: Session, project_id: str, pending: dict[str, Any] | None
             task.state = "cancelled"
     clear_pending_proposal(db, project_id)
     db.flush()
+
+
+def _record_expression_suggestion(
+    db: Session, project_id: str, summary: dict[str, Any] | None
+) -> str | None:
+    """Persist an expression_type suggestion derived from a run summary."""
+    expr = summary.get("expression") if isinstance(summary, dict) else None
+    if not isinstance(expr, dict):
+        return None
+    all_integer = expr.get("all_integer")
+    all_nonnegative = expr.get("all_nonnegative")
+    if not isinstance(all_integer, bool) or not isinstance(all_nonnegative, bool):
+        return None
+    if all_integer and all_nonnegative:
+        delete_project_field(db, project_id, "suggested_param:expression_type")
+        return None
+    value = "other"
+    upsert_project_field(
+        db,
+        project_id=project_id,
+        key="suggested_param:expression_type",
+        value=value,
+        status="agent_inferred",
+        source="upstream_summary",
+        evidence="expression values are not non-negative integer counts",
+    )
+    return value
+
+
+def _prepare_geo_followup(
+    db: Session,
+    *,
+    project: Project,
+    outcome: ExecutionOutcome,
+    settings: Settings,
+) -> tuple[str, dict[str, Any]] | None:
+    """After a successful GEO split with a group table, prepare the DE step.
+
+    Creates a follow-up differential_expression task in ``interview`` state
+    with counts/group artifacts already attached and an upstream-inferred
+    expression_type when the matrix is not count-like. The user still has to
+    supply/confirm the contrast and explicitly confirm the proposal.
+    """
+    summary = outcome.summary or {}
+    group_info = summary.get("group") if isinstance(summary.get("group"), dict) else {}
+    if not group_info.get("present"):
+        return None
+    artifact_map = {a.artifact: a for a in outcome.result.artifacts}
+    if not {"counts", "group"} <= set(artifact_map):
+        return None
+    try:
+        registry = discover(settings.skills_dir)
+    except SkillContractError:
+        return None
+    if "differential_expression" not in registry:
+        return None
+    de_contract = registry.get("differential_expression")
+    de_task = Task(
+        project_id=project.id,
+        title="差异分析（续接 GEO 拆分）",
+        analysis_type="differential_expression",
+        state="interview",
+    )
+    db.add(de_task)
+    db.flush()
+    db.refresh(de_task)
+    required = set(required_keys(de_contract))
+    for key in ("counts", "group"):
+        path = str((outcome.workspace / artifact_map[key].path).resolve())
+        upsert_field(
+            db,
+            task_id=de_task.id,
+            key=key,
+            value=path,
+            status="file_verified",
+            source="artifact",
+            evidence=f"latest:{key}",
+            is_required=key in required,
+        )
+    suggested: dict[str, Any] = {}
+    expr = summary.get("expression") if isinstance(summary.get("expression"), dict) else {}
+    if "expression_type" in de_contract.params and isinstance(
+        expr.get("all_integer"), bool
+    ):
+        if not (expr.get("all_integer") and expr.get("all_nonnegative")):
+            upsert_field(
+                db,
+                task_id=de_task.id,
+                key="expression_type",
+                value="other",
+                status="agent_inferred",
+                source="upstream_summary",
+                evidence=(
+                    "non-count expression values in upstream "
+                    "geo_series_matrix_extract summary"
+                ),
+                is_required="expression_type" in required,
+            )
+            suggested["expression_type"] = "other"
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="pending_task_id",
+        value=de_task.id,
+        status="user_confirmed",
+        source="agent",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="pending_skill",
+        value="differential_expression",
+        status="user_confirmed",
+        source="agent",
+    )
+    groups = group_info.get("groups") if isinstance(group_info.get("groups"), dict) else {}
+    group_text = "、".join(f"{k} ({v})" for k, v in groups.items()) or "（无）"
+    lines = [
+        "下一步可以直接续接差异分析：表达矩阵和分组表已作为上游产物准备好。",
+        f"检测到分组：{group_text}。",
+        "请告诉我对比方向（格式 A_vs_B，例如“比较 groupA 和 groupB”；logFC > 0 表示 A 相对 B 上调）。",
+    ]
+    if suggested.get("expression_type"):
+        lines.append(
+            "已根据表达值分布推断 expression_type=other（非 counts，结果将标记为 exploratory），"
+            "会在提案参数中列出，确认前请留意。"
+        )
+    followup = "\n".join(lines)
+    info = {
+        "skill": "differential_expression",
+        "task_id": de_task.id,
+        "inputs": {key: str((outcome.workspace / artifact_map[key].path).resolve()) for key in ("counts", "group")},
+        "suggested_params": suggested,
+    }
+    return followup, info
 
 
 def _execute_task(
@@ -698,6 +870,7 @@ def _execute_task(
         summary=outcome.summary,
         artifacts=recorded,
     )
+    _record_expression_suggestion(db, project.id, outcome.summary)
     preview = _preview_table(contract, outcome.workspace)
     artifact_names = [a.artifact for a in outcome.result.artifacts]
     text, interpret_degraded, interpret_note = interpret_result(
@@ -709,6 +882,24 @@ def _execute_task(
         user_message=user_content,
         skill_instructions=contract.instructions or None,
     )
+    followup_question: str | None = None
+    followup_info: dict[str, Any] | None = None
+    if contract.name == "geo_series_matrix_extract":
+        prepared = _prepare_geo_followup(
+            db, project=project, outcome=outcome, settings=settings
+        )
+        if prepared is not None:
+            followup_question, followup_info = prepared
+            text = text + "\n\n" + followup_question
+    payload: dict[str, Any] = {
+        "task_id": task.id,
+        "skill": contract.name,
+        "summary": outcome.summary,
+        "artifacts": artifacts,
+        "degraded": interpret_degraded,
+    }
+    if followup_info is not None:
+        payload["followup"] = followup_info
     assistant = add_project_message(
         db,
         project_id=project.id,
@@ -716,13 +907,7 @@ def _execute_task(
         role="agent",
         message_type="result",
         content=text,
-        payload={
-            "task_id": task.id,
-            "skill": contract.name,
-            "summary": outcome.summary,
-            "artifacts": artifacts,
-            "degraded": interpret_degraded,
-        },
+        payload=payload,
     )
     db.commit()
     return ProjectChatResult(
@@ -733,6 +918,7 @@ def _execute_task(
         skill=contract.name,
         task_id=task.id,
         assistant=assistant,
+        question=followup_question,
         context=list_project_context(db, project.id),
         outcome=outcome,
         execution=execution,

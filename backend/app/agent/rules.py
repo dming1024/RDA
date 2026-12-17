@@ -33,6 +33,10 @@ SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
         "差异", "differential", "edger", "deseq2", "limma", "deg", "表达差异",
         "比较", "对比", "compare", "contrast", "fold change",
     ),
+    "geo_series_matrix_extract": (
+        "series_matrix", "series matrix", "geo数据", "geo 数据", "解析geo",
+        "拆分", "拆表", "提取表达矩阵",
+    ),
 }
 
 _QUESTION_MARKERS = (
@@ -59,15 +63,15 @@ _AFFIRMATIVE = {
 _PUNCT = " \t\r\n.!?。！？、，,;；:：\"'“”‘’"
 
 _CONTRAST_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_.-]*)\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.-]*)\b",
+    r"\b([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.+/-]*)",
     re.IGNORECASE,
 )
 _CN_CONTRAST_RE = re.compile(
-    r"(?:比较|对比)\s*([A-Za-z][A-Za-z0-9_.-]*)\s*(?:和|与|跟)\s*([A-Za-z][A-Za-z0-9_.-]*)"
+    r"(?:比较|对比)\s*([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:和|与|跟)\s*([A-Za-z][A-Za-z0-9_.+/-]*)"
 )
 _ABS_PATH_RE = re.compile(r"(?<![\w.])/(?:[^\s,;'\"()，。、；：！？]+)")
 _REL_FILE_RE = re.compile(
-    r"(?<![\w/:])([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt))\b",
+    r"(?<![\w/:])([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt)(?:\.gz)?)\b",
     re.IGNORECASE,
 )
 _METHODS = ("edger", "deseq2", "limma")
@@ -250,6 +254,8 @@ def _match_input_key(
         "counts": ("count", "expr", "matrix", "tpm", "fpkm", "cpm"),
         "de_result": ("de_result", "diff", "deg", "_de", "result"),
         "gene_sets": ("pathway", "geneset", "gene_set", "hallmark", "go"),
+        "series_matrix": ("series_matrix", "series", "gse", "geo"),
+        "annotation": ("annotation", "subtype", "group", "sample", "meta", "pheno"),
     }
     for key in contract.inputs:
         if key not in hints:
@@ -299,7 +305,11 @@ def rule_extract_project(
     for raw in _ABS_PATH_RE.findall(text):
         raw = raw.rstrip(".,;:)]}")
         path = Path(raw)
-        if path.suffix.lower() not in {".csv", ".tsv", ".txt", ".gmt"}:
+        lower_name = path.name.lower()
+        if not (
+            path.suffix.lower() in {".csv", ".tsv", ".txt", ".gmt"}
+            or lower_name.endswith((".csv.gz", ".tsv.gz", ".txt.gz", ".gmt.gz"))
+        ):
             continue
         if not path.is_file():
             continue
@@ -364,6 +374,16 @@ def rule_extract_project(
         elif re.search(r"(全部|所有|\ball\b|上下调)", lowered):
             _add_param(contract, params, notes, "direction", "all", "all")
 
+    if "group_field" in contract.params:
+        for pattern in (
+            r"(?:group_field|分组字段)\s*(?:=|为|是|用|：|:)?\s*([A-Za-z][A-Za-z0-9_.-]*)",
+            r"(?:按|用|以)\s*([A-Za-z][A-Za-z0-9_.-]*)\s*(?:字段|分组|组)",
+        ):
+            m = re.search(pattern, text, re.IGNORECASE)
+            if m:
+                _add_param(contract, params, notes, "group_field", m.group(1), m.group(0))
+                break
+
     # --- numeric params --------------------------------------------------
     for key, patterns in _NUMERIC_PATTERNS.items():
         if key not in contract.params or key in params:
@@ -408,7 +428,7 @@ def rule_project_extraction(
         # If the user supplied data files without naming a skill, default to
         # differential expression when that skill exists.
         if "differential_expression" in registry and (
-            re.search(r"\.(csv|tsv|txt)\b", (content or "").lower())
+            re.search(r"\.(csv|tsv|txt)\b(?!\.gz)", (content or "").lower())
         ):
             skill = "differential_expression"
             intent = "run_analysis"

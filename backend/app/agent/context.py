@@ -210,6 +210,14 @@ def compute_readiness(
             if key not in inferred_required:
                 inferred_required.append(key)
             inferred_values[key] = value
+        elif (
+            row.status == "agent_inferred"
+            and row.source == "upstream_summary"
+            and _value_ok(spec, value)
+        ):
+            # Optional parameter suggested from upstream results is listed in
+            # the proposal for explicit user confirmation.
+            params[key] = value
         elif key in required:
             missing_params.append(key)
 
