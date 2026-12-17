@@ -23,7 +23,10 @@ def contract():
 
 @pytest.mark.parametrize(
     "text",
-    ["yes", "YES", " Ok! ", "run", "confirm", "go", "好", "确认。", "运行", "可以", " 是！ "],
+    [
+        "yes", "YES", " Ok! ", "run", "confirm", "go", "好", "确认。", "运行",
+        "可以", " 是！ ", "正确", " 正确！", "对", "对的", "没错", "没问题", "是的",
+    ],
 )
 def test_affirmative_words(text):
     assert is_affirmative(text) is True

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from app.agent.extract import FieldPatch
+from app.agent.interview import is_affirmative
 from app.execution.discovery import find_mentioned_file
 from app.skills.contract import SkillContract, SkillContractError, check_param_value
 from app.skills.registry import SkillRegistry
@@ -56,12 +57,6 @@ _MODIFY_MARKERS = (
     "change", "rerun", "switch", "use ", "set ", "改为使用", "用limma", "用 limma",
     "用edger", "用 edger", "用deseq2", "用 deseq2",
 )
-_AFFIRMATIVE = {
-    "yes", "ok", "okay", "run", "confirm", "go", "好", "好的", "确认", "运行",
-    "可以", "是", "执行", "开始", "确认运行",
-}
-_PUNCT = " \t\r\n.!?。！？、，,;；:：\"'“”‘’"
-
 _CONTRAST_RE = re.compile(
     r"\b([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.+/-]*)",
     re.IGNORECASE,
@@ -127,12 +122,6 @@ def strip_fence(text: str) -> str:
         if stripped.rstrip().endswith("```"):
             stripped = stripped.rstrip()[:-3]
     return stripped.strip()
-
-
-def is_affirmative(text: str | None) -> bool:
-    if not text:
-        return False
-    return text.strip().lower().strip(_PUNCT) in _AFFIRMATIVE
 
 
 def _contains_any(text_lower: str, needles: tuple[str, ...]) -> bool:

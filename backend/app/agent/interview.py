@@ -8,7 +8,11 @@ from app.agent.context import Readiness
 from app.skills.contract import ParamSpec, SkillContract
 
 AFFIRMATIVE_WORDS = frozenset(
-    {"yes", "ok", "okay", "run", "confirm", "go", "好", "确认", "运行", "可以", "是"}
+    {
+        "yes", "y", "ok", "okay", "run", "confirm", "go",
+        "好", "好的", "确认", "确认正确", "运行", "可以", "行", "是", "是的",
+        "对", "对的", "正确", "没错", "没问题", "嗯", "执行", "开始", "确认运行",
+    }
 )
 _PUNCT = " \t\r\n.!?。！？、，,;；:：\"'“”‘’"
 

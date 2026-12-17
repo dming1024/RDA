@@ -353,7 +353,8 @@ def test_llm_failure_degrades_and_inferred_fields_require_confirmation(env):
     assert body["state"] == "interview"
     assert body["missing_fields"] == ["group"]
 
-    body = _chat(client, pid, content="是").json()
+    # Natural confirmation phrasing ("正确") must be accepted too.
+    body = _chat(client, pid, content="正确").json()
     assert body["state"] == "completed", body
     assert body["assistant"]["content"] == "探索完成。"
 
