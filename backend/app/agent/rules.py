@@ -189,6 +189,11 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
         r"(?<![a-z0-9_])de(?![a-z0-9_])", text
     ):
         return "differential_expression"
+    # An explicit contrast specification (e.g. "MSI vs MSS/EMT") implies DE.
+    if "differential_expression" in registry and (
+        _CONTRAST_RE.search(text) or _CN_CONTRAST_RE.search(text)
+    ):
+        return "differential_expression"
     return None
 
 

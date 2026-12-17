@@ -1707,8 +1707,7 @@ def handle_project_chat(
             explicit_skill=explicit_skill,
         )
         if (
-            not _has_valid_data_root(project)
-            and not attachments
+            not attachments
             and extraction.skill is None
             and extraction.intent != "cancel"
         ):
@@ -1722,9 +1721,13 @@ def handle_project_chat(
             )
             if rule_extraction.skill is not None:
                 rule_extraction.degraded = extraction.degraded
+                fallback_note = (
+                    "no data directory confirmed yet; used deterministic skill detection"
+                    if not _has_valid_data_root(project)
+                    else "LLM returned no skill; used deterministic skill detection"
+                )
                 rule_extraction.note = _join_notes(
-                    extraction.note,
-                    "no data directory confirmed yet; used deterministic skill detection",
+                    extraction.note, fallback_note
                 )
                 extraction = rule_extraction
 

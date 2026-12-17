@@ -24,6 +24,11 @@ def test_detect_skill_routing(registry):
     assert detect_skill("对结果做富集分析", registry) == "enrichment_analysis"
     assert detect_skill("把 top 基因画个图", registry) == "visualize_de"
     assert detect_skill("今天天气怎么样", registry) is None
+    # An explicit contrast specification implies differential expression.
+    assert (
+        detect_skill("继续这个分析项目，分组信息为：MSI vs MSS/EMT", registry)
+        == "differential_expression"
+    )
 
 
 def test_detect_skill_ignores_keywords_inside_paths(registry):

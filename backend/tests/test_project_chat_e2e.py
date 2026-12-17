@@ -492,3 +492,27 @@ def test_project_memory_versioning():
     assert len(revisions) == 2
     assert revisions[-1].prev_value_json == {"value": "a_vs_b"}
     assert len(list_project_context(db, project.id)) == 1
+
+
+def test_llm_no_skill_falls_back_to_contrast_rule(env):
+    client, settings, project, project_data = env
+    pid = project["id"]
+    provider = FakeProvider(
+        [
+            {
+                "intent": "question",
+                "skill": None,
+                "inputs": [],
+                "params": [],
+                "answer": "请确认对比方向。",
+            }
+        ]
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: provider
+    r = _chat(client, pid, content="继续这个分析项目，分组信息为：MSI vs MSS/EMT")
+    body = r.json()
+    assert r.status_code == 200, r.text
+    assert body["skill"] == "differential_expression"
+    assert body["state"] == "awaiting_execution_approval"
+    assert body["proposal"]["params"]["contrast"] == "MSI_vs_MSS/EMT"
+    assert "deterministic skill detection" in (body["note"] or "")
