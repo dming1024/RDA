@@ -9,6 +9,8 @@ from app.agent.interview import (
     guard_active,
     guard_confirm,
     is_affirmative,
+    is_cancel,
+    is_negative,
     next_question,
 )
 from app.skills.registry import discover
@@ -26,15 +28,42 @@ def contract():
     [
         "yes", "YES", " Ok! ", "run", "confirm", "go", "好", "确认。", "运行",
         "可以", " 是！ ", "正确", " 正确！", "对", "对的", "没错", "没问题", "是的",
+        "确认，正确", "好的，确认", "对的吧", "好的", "确认一下",
     ],
 )
 def test_affirmative_words(text):
     assert is_affirmative(text) is True
 
 
-@pytest.mark.parametrize("text", [None, "", "no", "not yet", "yes please wait", "改用 limma"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        None, "", "no", "not yet", "yes please wait", "改用 limma",
+        "确认，用limma", "对，用limma", "不正确", "不对",
+    ],
+)
 def test_non_affirmative(text):
     assert is_affirmative(text) is False
+
+
+@pytest.mark.parametrize("text", ["不对", "不正确", "不行", "不是", "错误", "错了", "no", "wrong"])
+def test_negative_words(text):
+    assert is_negative(text) is True
+
+
+@pytest.mark.parametrize("text", ["正确", "确认", "", None, "不对，用 limma 重跑"])
+def test_non_negative(text):
+    assert is_negative(text) is False
+
+
+@pytest.mark.parametrize("text", ["取消", "取消吧", "算了", "不用了", "cancel"])
+def test_cancel_words(text):
+    assert is_cancel(text) is True
+
+
+@pytest.mark.parametrize("text", ["取消后改用 limma", "正确", ""])
+def test_non_cancel(text):
+    assert is_cancel(text) is False
 
 
 def test_question_priority_missing_inputs(contract):

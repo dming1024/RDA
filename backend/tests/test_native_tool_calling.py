@@ -438,3 +438,14 @@ def test_http_project_chat_native_tool_calling_e2e(client, tmp_path):
     finally:
         app.dependency_overrides.pop(get_settings, None)
         app.dependency_overrides.pop(get_llm_provider, None)
+
+
+def test_planner_value_grounding_uses_token_boundaries():
+    from app.agent.planner import _value_in_text
+
+    assert _value_in_text("up", "用 group 表做富集") is False
+    assert _value_in_text("up", "只取 up 基因") is True
+    assert _value_in_text(10, "min_count=100") is False
+    assert _value_in_text(10, "min_count=10") is True
+    assert _value_in_text("treated_vs_control", "比较 treated 和 control") is True
+    assert _value_in_text("treated_vs_control", "比较 untreated 和 control") is False

@@ -125,3 +125,38 @@ def test_rule_project_extraction_defaults_to_de_for_files(registry, tmp_path):
     )
     assert ex.skill == "differential_expression"
     assert ex.inputs[0].key == "counts"
+
+
+def test_rule_extract_ascii_tokens_adjacent_to_chinese(registry, tmp_path):
+    contract = registry.get("differential_expression")
+    counts = tmp_path / "counts.csv"
+    counts.write_text("gene,S1\ng1,1\n", encoding="utf-8")
+    group = tmp_path / "group.csv"
+    group.write_text("sample,group\nS1,control\n", encoding="utf-8")
+    files = [
+        {"path": str(counts), "rel_path": "counts.csv", "name": "counts.csv",
+         "suffix": ".csv", "role": "counts", "columns": ["gene", "S1"]},
+        {"path": str(group), "rel_path": "group.csv", "name": "group.csv",
+         "suffix": ".csv", "role": "group", "columns": ["sample", "group"]},
+    ]
+
+    inputs, params, _ = rule_extract_project(
+        "帮我做MSI_vs_MSS差异分析", contract, []
+    )
+    assert {p.key: p.value for p in params}["contrast"] == "MSI_vs_MSS"
+    assert (
+        detect_skill("继续这个项目的MSI_vs_MSS分析", registry)
+        == "differential_expression"
+    )
+
+    inputs, params, _ = rule_extract_project(
+        "用counts.csv和group.csv比较a和b做差异分析", contract, files
+    )
+    assert {p.key: p.value for p in inputs} == {
+        "counts": str(counts.resolve()),
+        "group": str(group.resolve()),
+    }
+    assert {p.key: p.value for p in params}["contrast"] == "a_vs_b"
+
+    _, params, _ = rule_extract_project("表达值用tpm", contract, [])
+    assert {p.key: p.value for p in params}["expression_type"] == "tpm"

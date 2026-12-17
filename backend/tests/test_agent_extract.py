@@ -180,3 +180,15 @@ def test_select_skill_uses_provider():
     assert select_skill(["a", "b"], "do b", provider) == "b"
     bad = FakeProvider('{"skill": "zzz"}')
     assert select_skill(["a", "b"], "do b", bad) is None
+
+
+def test_rule_extract_legacy_chinese_contrast_and_adjacent_paths(contract, tmp_path):
+    counts, group = _write_data(tmp_path)
+    text = f"用edger做差异分析，比较treated和control，counts在{counts}，group在{group}"
+    patches, notes = rule_extract(text, contract)
+    by_key = {p.key: p for p in patches}
+    assert by_key["contrast"].value == "treated_vs_control"
+    assert by_key["method"].value == "edger"
+    assert by_key["counts"].value == str(counts.resolve())
+    assert by_key["group"].value == str(group.resolve())
+    assert notes == []

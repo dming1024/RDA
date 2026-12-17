@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.agent.context import Readiness
@@ -10,11 +11,29 @@ from app.skills.contract import ParamSpec, SkillContract
 AFFIRMATIVE_WORDS = frozenset(
     {
         "yes", "y", "ok", "okay", "run", "confirm", "go",
-        "好", "好的", "确认", "确认正确", "运行", "可以", "行", "是", "是的",
-        "对", "对的", "正确", "没错", "没问题", "嗯", "执行", "开始", "确认运行",
+        "好", "好的", "确认", "确认一下", "确认正确", "运行", "可以", "行",
+        "是", "是的", "对", "对的", "正确", "没错", "没问题", "嗯", "嗯嗯",
+        "执行", "开始", "确认运行", "继续", "continue", "proceed",
+        "确定", "确定一下", "确认无误", "无误", "没有问题",
+    }
+)
+NEGATIVE_WORDS = frozenset(
+    {
+        "no", "n", "wrong", "incorrect", "不", "不是", "不是的", "不对", "不正确",
+        "错误", "错了", "错", "不行", "否", "有误", "搞错了", "说错了",
+        "不是这个", "不是这样",
+    }
+)
+CANCEL_WORDS = frozenset(
+    {
+        "cancel", "abort", "stop", "quit", "退出", "取消", "取消分析", "取消任务",
+        "放弃", "放弃吧", "算了", "不用了", "不要了", "不要", "停止", "结束",
+        "别做了",
     }
 )
 _PUNCT = " \t\r\n.!?。！？、，,;；:：\"'“”‘’"
+_SPLIT_RE = re.compile(r"[\s,，。.!！?？;；:：、]+")
+_PARTICLES = "吧呀啊呢哦嘛了的"
 
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "blocked"})
 
@@ -23,11 +42,61 @@ class InvalidStateError(RuntimeError):
     """Raised when a chat action is not legal in the task's current state."""
 
 
-def is_affirmative(text: str | None) -> bool:
-    """True only for a short, standalone affirmative token (punctuation-safe)."""
-    if not text:
+def _tokens(text: str | None) -> list[str]:
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return []
+    tokens: list[str] = []
+    for part in _SPLIT_RE.split(cleaned):
+        token = part.strip().strip(_PUNCT)
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _matches_words(text: str | None, words: frozenset[str]) -> bool:
+    tokens = _tokens(text)
+    if not tokens:
         return False
-    return text.strip().lower().strip(_PUNCT) in AFFIRMATIVE_WORDS
+    for token in tokens:
+        if token in words:
+            continue
+        stripped = token.rstrip(_PARTICLES)
+        if stripped and stripped in words:
+            continue
+        return False
+    return True
+
+
+def is_affirmative(text: str | None) -> bool:
+    """True only for short standalone affirmative phrases (punctuation-safe)."""
+    return _matches_words(text, AFFIRMATIVE_WORDS)
+
+
+def is_negative(text: str | None) -> bool:
+    """True only for short standalone rejection phrases (e.g. 不对/不正确)."""
+    return _matches_words(text, NEGATIVE_WORDS)
+
+
+def is_cancel(text: str | None) -> bool:
+    """True only for short standalone cancellation phrases."""
+    return _matches_words(text, CANCEL_WORDS)
+
+
+def starts_with_affirmative(text: str | None) -> bool:
+    """True when a multi-part message starts with an affirmative token.
+
+    Example: "正确，用 limma" starts with "正确" so the pending inferred value
+    should be confirmed while the rest of the sentence still carries edits.
+    """
+    tokens = _tokens(text)
+    if len(tokens) < 2:
+        return False
+    first = tokens[0]
+    if first in AFFIRMATIVE_WORDS:
+        return True
+    stripped = first.rstrip(_PARTICLES)
+    return bool(stripped) and stripped in AFFIRMATIVE_WORDS
 
 
 def guard_active(task: Any) -> None:

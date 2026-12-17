@@ -27,6 +27,7 @@ from app.agent.interview import (
     guard_active,
     guard_confirm,
     is_affirmative,
+    is_negative,
     next_question,
 )
 from app.agent.llm import DisabledProvider, LLMProvider, get_llm_provider
@@ -346,6 +347,32 @@ def chat(
             fields=[],
             degraded=no_llm,
             note=f"confirmed inferred field: {key}",
+        )
+    elif (
+        is_negative(payload.content)
+        and not payload.attachments
+        and not pre.missing_inputs
+        and not pre.missing_params
+        and pre.inferred_required
+    ):
+        key = pre.inferred_required[0]
+        row = ctx_map[key]
+        value = (row.value_json or {}).get("value")
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=key,
+            value=value,
+            status="missing",
+            source="user_text",
+            evidence="user rejected inferred value",
+            is_required=key in required,
+        )
+        result = ExtractionResult(
+            skill=None,
+            fields=[],
+            degraded=no_llm,
+            note=f"rejected inferred field: {key}",
         )
     else:
         result = extract_turn(

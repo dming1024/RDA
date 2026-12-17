@@ -58,15 +58,17 @@ _MODIFY_MARKERS = (
     "用edger", "用 edger", "用deseq2", "用 deseq2",
 )
 _CONTRAST_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.+/-]*)",
+    r"(?<![A-Za-z0-9_.+/-])([A-Za-z][A-Za-z0-9_.+/-]*)"
+    r"\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.+/-]*)",
     re.IGNORECASE,
 )
 _CN_CONTRAST_RE = re.compile(
     r"(?:比较|对比)\s*([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:和|与|跟)\s*([A-Za-z][A-Za-z0-9_.+/-]*)"
 )
-_ABS_PATH_RE = re.compile(r"(?<![\w.])/(?:[^\s,;'\"()，。、；：！？]+)")
+_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])/(?:[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+)")
 _REL_FILE_RE = re.compile(
-    r"(?<![\w/:])([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt)(?:\.gz)?)\b",
+    r"(?<![A-Za-z0-9_/:])([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt)(?:\.gz)?)"
+    r"(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _METHODS = ("edger", "deseq2", "limma")
@@ -129,8 +131,9 @@ def _contains_any(text_lower: str, needles: tuple[str, ...]) -> bool:
 
 
 _SKILL_PATH_RE = re.compile(
-    r"(?<![\w.])/(?:[^\s,;'\"()，。、；：！？]+)"
-    r"|[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:csv|tsv|txt|gmt|xlsx|rds|h5ad)\b",
+    r"(?<![A-Za-z0-9_.])/(?:[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+)"
+    r"|(?<![A-Za-z0-9_/])[A-Za-z0-9_][A-Za-z0-9_./-]*"
+    r"\.(?:csv|tsv|txt|gmt|xlsx|rds|h5ad)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
@@ -352,20 +355,20 @@ def rule_extract_project(
         for etype in _EXPRESSION_TYPES:
             if etype == default:
                 continue
-            if re.search(rf"\b{etype}\b", lowered):
+            if re.search(rf"(?<![A-Za-z0-9_]){etype}(?![A-Za-z0-9_])", lowered):
                 _add_param(contract, params, notes, "expression_type", etype, etype)
                 break
     if "inference_type" in contract.params:
         for itype in ("confirmatory", "exploratory"):
-            if re.search(rf"\b{itype}\b", lowered):
+            if re.search(rf"(?<![A-Za-z0-9_]){itype}(?![A-Za-z0-9_])", lowered):
                 _add_param(contract, params, notes, "inference_type", itype, itype)
                 break
     if "direction" in contract.params:
-        if re.search(r"(上调|up[- ]?regulated|\bup\b|只.*上调)", lowered):
+        if re.search(r"(上调|up[- ]?regulated|(?<![A-Za-z0-9_])up(?![A-Za-z0-9_])|只.*上调)", lowered):
             _add_param(contract, params, notes, "direction", "up", "up")
-        elif re.search(r"(下调|down[- ]?regulated|\bdown\b|只.*下调)", lowered):
+        elif re.search(r"(下调|down[- ]?regulated|(?<![A-Za-z0-9_])down(?![A-Za-z0-9_])|只.*下调)", lowered):
             _add_param(contract, params, notes, "direction", "down", "down")
-        elif re.search(r"(全部|所有|\ball\b|上下调)", lowered):
+        elif re.search(r"(全部|所有|(?<![A-Za-z0-9_])all(?![A-Za-z0-9_])|上下调)", lowered):
             _add_param(contract, params, notes, "direction", "all", "all")
 
     if "group_field" in contract.params:
@@ -422,7 +425,10 @@ def rule_project_extraction(
         # If the user supplied data files without naming a skill, default to
         # differential expression when that skill exists.
         if "differential_expression" in registry and (
-            re.search(r"\.(csv|tsv|txt)\b(?!\.gz)", (content or "").lower())
+            re.search(
+                r"\.(csv|tsv|txt)(?![A-Za-z0-9_.])",
+                (content or "").lower(),
+            )
         ):
             skill = "differential_expression"
             intent = "run_analysis"

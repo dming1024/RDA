@@ -334,15 +334,20 @@ def run_repl(
         elif line == "/cancel":
             action, content = "cancel", None
         attachments = pending_attachments if action == "message" else {}
-        result = _send(
-            db,
-            project,
-            settings,
-            content=content,
-            action=action,
-            attachments=dict(attachments),
-            skill=None,
-        )
+        try:
+            result = _send(
+                db,
+                project,
+                settings,
+                content=content,
+                action=action,
+                attachments=dict(attachments),
+                skill=None,
+            )
+        except SystemExit:
+            # Invalid input in interactive mode should not terminate the REPL.
+            print("（本次输入未被接受，请修正后重试；可用 /clear-attach 清除附件）")
+            continue
         if action == "message":
             pending_attachments.clear()
         _print_result(result)

@@ -517,3 +517,127 @@ def test_llm_no_skill_falls_back_to_contrast_rule(env):
     assert body["state"] == "awaiting_execution_approval"
     assert body["proposal"]["params"]["contrast"] == "MSI_vs_MSS/EMT"
     assert "deterministic skill detection" in (body["note"] or "")
+
+
+def test_rejected_inferred_value_is_cleared_and_user_can_supply_new_value(env):
+    client, settings, project, project_data = env
+    pid = project["id"]
+    provider = FakeProvider(
+        [
+            {
+                "intent": "run_analysis",
+                "skill": "differential_expression",
+                "inputs": [],
+                "params": [
+                    {
+                        "key": "contrast",
+                        "value": "treated_vs_control",
+                        "status": "agent_inferred",
+                    }
+                ],
+                "answer": None,
+            },
+            {
+                "intent": "modify_analysis",
+                "skill": "differential_expression",
+                "inputs": [],
+                "params": [
+                    {
+                        "key": "contrast",
+                        "value": "treated_vs_control",
+                        "status": "user_confirmed",
+                    },
+                    {"key": "method", "value": "edger", "status": "user_confirmed"},
+                ],
+                "answer": None,
+            },
+        ]
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: provider
+    try:
+        body = _chat(client, pid, content="帮我分析一下这批数据").json()
+        assert body["state"] == "interview", body
+        assert "treated_vs_control" in body["question"]
+
+        # Rejecting an inferred value must not loop on the same yes/no question.
+        body = _chat(client, pid, content="不正确").json()
+        assert body["state"] == "interview", body
+        assert body["missing_fields"] == ["contrast"]
+        assert "已清除" in body["assistant"]["content"]
+        assert "treated_vs_control" not in body["assistant"]["content"]
+
+        # Supplying the corrected value proceeds to the proposal.
+        body = _chat(
+            client, pid, content="比较 treated 和 control 做差异分析，用 edger"
+        ).json()
+        assert body["state"] == "awaiting_execution_approval", body
+        assert body["proposal"]["params"]["contrast"] == "treated_vs_control"
+        assert body["proposal"]["params"]["method"] == "edger"
+    finally:
+        app.dependency_overrides.pop(get_llm_provider, None)
+
+
+def test_natural_cancel_reads_as_cancel_not_new_analysis(env):
+    client, settings, project, project_data = env
+    pid = project["id"]
+    body = _chat(client, pid, content="先做质控探索").json()
+    assert body["state"] == "awaiting_execution_approval"
+    body = _chat(client, pid, content="取消吧").json()
+    assert body["state"] == "cancelled"
+    assert "已取消" in body["assistant"]["content"]
+
+
+def test_affirmative_with_extra_edit_confirms_and_applies_edit(env):
+    client, settings, project, project_data = env
+    pid = project["id"]
+    provider = FakeProvider(
+        [
+            {
+                "intent": "run_analysis",
+                "skill": "differential_expression",
+                "inputs": [],
+                "params": [
+                    {
+                        "key": "contrast",
+                        "value": "treated_vs_control",
+                        "status": "agent_inferred",
+                    }
+                ],
+                "answer": None,
+            },
+            {
+                "intent": "modify_analysis",
+                "skill": "differential_expression",
+                "inputs": [],
+                "params": [
+                    {"key": "method", "value": "limma", "status": "user_confirmed"}
+                ],
+                "answer": None,
+            },
+        ]
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: provider
+    try:
+        body = _chat(client, pid, content="帮我分析一下这批数据").json()
+        assert body["state"] == "interview", body
+        body = _chat(client, pid, content="正确，用 limma").json()
+        assert body["state"] == "awaiting_execution_approval", body
+        assert body["proposal"]["params"]["contrast"] == "treated_vs_control"
+        assert body["proposal"]["params"]["method"] == "limma"
+    finally:
+        app.dependency_overrides.pop(get_llm_provider, None)
+
+
+def test_rule_mode_continue_project_then_supply_contrast_and_confirm(env):
+    client, settings, project, project_data = env
+    pid = project["id"]
+    body = _chat(client, pid, content="让我们继续这个项目的差异分析吧").json()
+    assert body["skill"] == "differential_expression"
+    if body["state"] == "interview":
+        body = _chat(client, pid, content="treated_vs_control").json()
+    assert body["state"] == "awaiting_execution_approval", body
+    assert body["proposal"]["params"]["contrast"] == "treated_vs_control"
+
+    body = _chat(client, pid, content="正确").json()
+    assert body["state"] == "completed", body
+    assert "de_result" in {a["artifact"] for a in body["artifacts"]}

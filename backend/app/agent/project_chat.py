@@ -48,10 +48,16 @@ from app.agent.memory import (
     update_memory_after_run,
     upsert_project_field,
 )
+from app.agent.interview import (
+    is_affirmative,
+    is_cancel,
+    is_negative,
+    next_question,
+    starts_with_affirmative,
+)
 from app.agent.planner import match_inputs_with_llm, plan_with_llm
 from app.agent.rules import (
     ProjectExtraction,
-    is_affirmative,
     rule_project_extraction,
 )
 from app.core.config import Settings
@@ -78,14 +84,13 @@ from app.skills.contract import (
 from app.skills.registry import SkillRegistry, discover
 
 VALID_ACTIONS = ("message", "confirm", "cancel")
-_CANCEL_WORDS = {"取消", "放弃", "算了", "cancel", "abort", "stop"}
 _TERMINAL_STATES = {"completed", "failed", "cancelled", "blocked"}
 
 _DATA_ROOT_QUESTION = (
     "请提供数据存储目录的绝对路径（数据所在目录，目录中应包含 counts/group 等项目数据文件）。"
 )
 _PATH_TOKEN_RE = re.compile(
-    r"(?<![\w.:/])(?:~|/)[^\s,;'\"()\[\]{}<>，。、；：！？]+"
+    r"(?<![A-Za-z0-9_.:/])(?:~|/)[^\s,;'\"()\[\]{}<>，。、；：！？\u4e00-\u9fff]+"
 )
 _DATA_FILE_SUFFIXES = {".csv", ".tsv", ".txt", ".gmt", ".rds", ".h5ad", ".xlsx"}
 _DATA_FILE_GZ_SUFFIXES = (".csv.gz", ".tsv.gz", ".txt.gz", ".gmt.gz")
@@ -816,7 +821,6 @@ def _execute_task(
     )
     if not readiness.ready:
         task.state = "interview"
-        from app.agent.interview import next_question
 
         question = next_question(contract, readiness)
         assistant = add_project_message(
@@ -1262,7 +1266,6 @@ def _resume_task_after_data_root(
         status="user_confirmed",
         source="agent",
     )
-    from app.agent.interview import next_question
 
     question = path_prefix + next_question(contract, readiness)
     assistant = add_project_message(
@@ -1361,9 +1364,8 @@ def handle_project_chat(
         for msg in list_project_messages(db, project.id, limit=12)
     ]
 
-    stripped = (content or "").strip().lower()
-    is_cancel = action == "cancel" or (
-        action == "message" and not attachments and stripped in _CANCEL_WORDS
+    cancel_requested = action == "cancel" or (
+        action == "message" and not attachments and is_cancel(content)
     )
     user_content = content if content is not None else (
         "(confirm)" if action == "confirm" else "(cancel)" if action == "cancel" else ""
@@ -1377,7 +1379,7 @@ def handle_project_chat(
         content=user_content,
     )
 
-    if is_cancel:
+    if cancel_requested:
         _cancel_pending(db, project.id, pending)
         assistant = add_project_message(
             db,
@@ -1513,10 +1515,78 @@ def handle_project_chat(
                     note=f"invalid data_root candidate: {data_root_candidate.resolved}",
                 )
 
-    wants_confirm = action == "confirm" or (
+    wants_reject = (
         action == "message"
         and not attachments
         and pending is not None
+        and is_negative(content)
+    )
+    if wants_reject:
+        task = db.get(Task, pending["task_id"])
+        if task is None:
+            clear_pending_proposal(db, project.id)
+            pending = None
+        else:
+            contract = registry.get(pending["skill"])
+            trusted, _ = _trusted_artifact_map(db, project.id)
+            ctx_map = get_context_map(db, task.id)
+            readiness = compute_readiness(
+                contract, ctx_map, roots, trusted_paths=trusted
+            )
+            if (
+                not readiness.missing_inputs
+                and not readiness.missing_params
+                and readiness.inferred_required
+            ):
+                key = readiness.inferred_required[0]
+                row = ctx_map[key]
+                value = (row.value_json or {}).get("value")
+                upsert_field(
+                    db,
+                    task_id=task.id,
+                    key=key,
+                    value=value,
+                    status="missing",
+                    source="user_text",
+                    evidence="user rejected inferred value",
+                    is_required=key in set(required_keys(contract)),
+                )
+                ctx_map = get_context_map(db, task.id)
+                readiness = compute_readiness(
+                    contract, ctx_map, roots, trusted_paths=trusted
+                )
+                task.state = "interview"
+                question = "好的，已清除该推断值。" + next_question(contract, readiness)
+            else:
+                task.state = task.state if task.state in _TERMINAL_STATES else "interview"
+                question = "请告诉我需要修改哪个参数或输入，以及新的值。"
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=task.id,
+                role="agent",
+                message_type="question",
+                content=question,
+                payload={"missing_fields": readiness.missing},
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state=task.state,
+                intent="modify_analysis",
+                action=action,
+                skill=contract.name,
+                task_id=task.id,
+                assistant=assistant,
+                missing_fields=readiness.missing,
+                question=question,
+                context=list_project_context(db, project.id),
+                degraded=False,
+            )
+
+    wants_confirm = action == "confirm" or (
+        action == "message"
+        and not attachments
         and is_affirmative(content)
     )
 
@@ -1638,8 +1708,7 @@ def handle_project_chat(
             )
         if not readiness.ready:
             task.state = "interview"
-            from app.agent.interview import next_question
-
+    
             question = next_question(contract, readiness)
             assistant = add_project_message(
                 db,
@@ -1899,6 +1968,29 @@ def handle_project_chat(
         notes=notes,
         trusted=trusted,
     )
+    # A message like "正确，用 limma" both confirms the pending inferred value
+    # and applies the extra edit, avoiding a repeated confirmation loop.
+    if reuse and starts_with_affirmative(content):
+        ctx_after = get_context_map(db, task.id)
+        required = set(required_keys(contract))
+        for key in required_keys(contract):
+            row = ctx_after.get(key)
+            if row is None or row.status != "agent_inferred":
+                continue
+            value = (row.value_json or {}).get("value")
+            upsert_field(
+                db,
+                task_id=task.id,
+                key=key,
+                value=value,
+                status="user_confirmed",
+                source="user_text",
+                evidence="user confirmed with additional instruction",
+                is_required=key in required,
+            )
+            notes.append(f"confirmed inferred {key}={value}")
+            break
+
     _inherit_project_context(
         db,
         project=project,
@@ -2039,7 +2131,6 @@ def handle_project_chat(
         status="user_confirmed",
         source="agent",
     )
-    from app.agent.interview import next_question
 
     question = next_question(contract, readiness)
     assistant = add_project_message(

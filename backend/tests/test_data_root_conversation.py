@@ -145,3 +145,33 @@ def test_path_only_message_confirms_directory_before_analysis(client, tmp_path):
     finally:
         app.dependency_overrides.pop(get_settings, None)
         app.dependency_overrides.pop(get_llm_provider, None)
+
+
+def test_data_root_path_adjacent_to_chinese_is_recognized(client, tmp_path):
+    data_dir = tmp_path / "natural_data"
+    _write_fixtures(data_dir)
+    settings = Settings(
+        env="test",
+        data_dir=str(tmp_path / "rda_data"),
+        skills_dir="skills",
+        llm_provider="disabled",
+    )
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides.pop(get_llm_provider, None)
+    try:
+        project = client.post("/api/v1/projects", json={"name": "natural"}).json()
+        pid = project["id"]
+        r = client.post(
+            f"/api/v1/projects/{pid}/chat",
+            json={"content": f"数据在{data_dir}", "action": "message"},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["intent"] == "set_data_root"
+        assert "counts.csv" in body["assistant"]["content"]
+        assert client.get(f"/api/v1/projects/{pid}").json()["data_root"] == str(
+            data_dir.resolve()
+        )
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+        app.dependency_overrides.pop(get_llm_provider, None)

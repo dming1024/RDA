@@ -25,12 +25,16 @@ from app.skills.contract import (
 _PARAM_STATUSES = ("user_confirmed", "agent_inferred")
 
 _CONTRAST_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_.-]*)\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.-]*)\b",
+    r"(?<![A-Za-z0-9_.+/-])([A-Za-z][A-Za-z0-9_.+/-]*)"
+    r"\s*(?:_vs_|vs\.?|versus)\s*([A-Za-z][A-Za-z0-9_.+/-]*)",
     re.IGNORECASE,
+)
+_CN_CONTRAST_RE = re.compile(
+    r"(?:比较|对比)\s*([A-Za-z][A-Za-z0-9_.+/-]*)\s*(?:和|与|跟)\s*([A-Za-z][A-Za-z0-9_.+/-]*)"
 )
 _METHODS = ("edger", "deseq2", "limma")
 _EXPRESSION_TYPES = ("counts", "tpm", "fpkm", "logcpm")
-_PATH_RE = re.compile(r"(?<![\w.])/[^\s,;'\"()，。、；：！？]+")
+_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])/[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+")
 _DATA_SUFFIXES = (".csv", ".tsv", ".txt")
 _COUNTS_HINTS = ("count", "expr", "matrix")
 _GROUP_HINTS = ("group", "sample", "design", "meta")
@@ -80,7 +84,7 @@ def rule_extract(
     patches: list[FieldPatch] = []
     notes: list[str] = []
 
-    match = _CONTRAST_RE.search(text)
+    match = _CONTRAST_RE.search(text) or _CN_CONTRAST_RE.search(text)
     if match and "contrast" in contract.params:
         value = f"{match.group(1)}_vs_{match.group(2).rstrip('.')}"
         if _param_ok(contract.params["contrast"], value):
@@ -93,7 +97,7 @@ def rule_extract(
     lowered = text.lower()
     if "method" in contract.params:
         for method in _METHODS:
-            if re.search(rf"\b{method}\b", lowered):
+            if re.search(rf"(?<![A-Za-z0-9_]){method}(?![A-Za-z0-9_])", lowered):
                 if _param_ok(contract.params["method"], method):
                     patches.append(
                         FieldPatch("method", method, "user_confirmed", "rule", method)
@@ -108,7 +112,7 @@ def rule_extract(
                 # "counts" collide with the counts-input label/path, so only
                 # overrides away from the default are worth extracting.
                 continue
-            if re.search(rf"\b{etype}\b", lowered):
+            if re.search(rf"(?<![A-Za-z0-9_]){etype}(?![A-Za-z0-9_])", lowered):
                 if _param_ok(expr_spec, etype):
                     patches.append(
                         FieldPatch(

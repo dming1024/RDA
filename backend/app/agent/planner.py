@@ -16,6 +16,7 @@ Fallbacks (each explicitly noted, never silent):
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -178,25 +179,37 @@ def _normalise_input_value(
     return stripped
 
 
+def _token_in_text(token: str, text: str) -> bool:
+    token = token.strip().lower()
+    if not token:
+        return False
+    if re.fullmatch(r"[a-z0-9_.+/-]+", token):
+        pattern = rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])"
+        return re.search(pattern, text) is not None
+    return token in text
+
+
 def _value_in_text(value: Any, content: str | None) -> bool:
     text = (content or "").lower()
     if not text:
         return False
     if isinstance(value, bool):
         token = "true" if value else "false"
-        return token in text or str(value).lower() in text
+        return _token_in_text(token, text) or _token_in_text(str(value), text)
     if isinstance(value, (int, float)):
         shown = str(value)
         compact = shown.rstrip("0").rstrip(".") if "." in shown else shown
-        return shown in text or (compact and compact in text)
+        return _token_in_text(shown, text) or (
+            bool(compact) and _token_in_text(compact, text)
+        )
     shown = str(value).strip().lower()
     if not shown:
         return False
-    if shown in text:
+    if _token_in_text(shown, text):
         return True
     if "_vs_" in shown:
         parts = [p for p in shown.split("_vs_") if p]
-        return bool(parts) and all(part in text for part in parts)
+        return bool(parts) and all(_token_in_text(part, text) for part in parts)
     return False
 
 
@@ -223,8 +236,8 @@ def _ground_input_status(
         if any(
             token in lowered
             for token in (
-                "结果", "result", "上一步", "刚才", "之前", "继续",
-                "previous", "last", "latest",
+                "结果", "result", "上一步", "上一个", "上次", "上面",
+                "刚才", "之前", "继续", "previous", "last", "latest",
             )
         ):
             return "user_confirmed"
