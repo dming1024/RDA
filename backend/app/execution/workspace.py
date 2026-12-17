@@ -147,13 +147,14 @@ def promote_artifact(
     if dest_root not in target.parents:
         raise ValueError(f"output escapes project outputs: {rel_output_path!r}")
 
+    project_root = project_outputs.parent.resolve()
     if target.exists():
         if sha256_file(target) == sha256:
-            return (target.relative_to(project_outputs.parent).as_posix(), target)
+            return (target.relative_to(project_root).as_posix(), target)
         suffix = target.suffix
         stem = target.name[: -len(suffix)] if suffix else target.name
         target = target.with_name(f"{stem}_{run_id}{suffix}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
-    return (target.relative_to(project_outputs.parent).as_posix(), target)
+    return (target.relative_to(project_root).as_posix(), target)

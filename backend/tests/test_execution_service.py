@@ -153,3 +153,31 @@ def test_execute_and_record_omits_optional_provenance_keys_when_none(tmp_path):
         assert "trigger_message_id" not in record.payload_json
     finally:
         db.close()
+
+
+def test_execute_and_record_with_relative_data_dir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    db, task = _new_session_and_task()
+    try:
+        contract = _contract()
+        counts, group = _write_fixtures(tmp_path)
+        outcome = execute_and_record(
+            db,
+            task,
+            contract,
+            {"counts": counts, "group": group},
+            {"contrast": "treated_vs_control"},
+            Path("data"),
+        )
+        assert outcome.result.ok is True, outcome.result.stderr
+        assert outcome.workspace == Path("data") / "workspaces" / "proj-1"
+        for artifact in outcome.result.artifacts:
+            assert artifact.path.startswith("outputs/differential_expression/")
+            assert (outcome.workspace / artifact.path).resolve().is_file()
+        rows = list(
+            db.execute(select(Artifact).where(Artifact.task_id == task.id)).scalars()
+        )
+        assert len(rows) == 3
+        assert all(Path(row.path).is_file() for row in rows)
+    finally:
+        db.close()
