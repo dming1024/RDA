@@ -415,3 +415,78 @@ def test_geo_extract_auto_prepares_de_followup_with_expression_hint(tmp_path):
             assert summary["contrast"] == "MSI_vs_MSS/EMT"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_presplit_noncount_matrix_infers_expression_type_for_slash_contrast(tmp_path):
+    data_dir = tmp_path / "project_data"
+    data_dir.mkdir()
+    # pre-split files like the ones produced by an earlier extraction
+    with (data_dir / "expression_matrix.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["ID_REF", *SAMPLES])
+        for i in range(20):
+            row = []
+            for j, st in enumerate(["MSI", "MSS/EMT", "MSI", "MSS/EMT", "MSI", "MSS/EMT"]):
+                v = 1.0 + 0.03 * i + 0.05 * j + (0.4 if st == "MSI" and i % 2 == 0 else 0.0)
+                row.append(f"{v:.4f}")
+            w.writerow([f"probe_{i:02d}", *row])
+    with (data_dir / "group_table.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["sample", "group"])
+        for s, g in zip(SAMPLES, ["MSI", "MSS/EMT", "MSI", "MSS/EMT", "MSI", "MSS/EMT"]):
+            w.writerow([s, g])
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    TestSession = sessionmaker(bind=engine, expire_on_commit=False)
+
+    def override_get_db():
+        db = TestSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    settings = Settings(
+        env="test",
+        allowed_data_roots=str(tmp_path),
+        data_dir=str(tmp_path / "data"),
+        skills_dir="skills",
+        llm_provider="disabled",
+    )
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides.pop(get_llm_provider, None)
+    try:
+        with TestClient(app) as client:
+            project = client.post(
+                "/api/v1/projects",
+                json={"name": "presplit", "data_root": str(data_dir)},
+            ).json()
+            pid = project["id"]
+            r = client.post(
+                f"/api/v1/projects/{pid}/chat",
+                json={
+                    "content": "继续这个分析项目，分组信息为：MSI vs MSS/EMT，做差异分析",
+                },
+            )
+            body = r.json()
+            assert r.status_code == 200, r.text
+            assert body["skill"] == "differential_expression"
+            assert body["state"] == "awaiting_execution_approval", body
+            assert body["proposal"]["params"]["contrast"] == "MSI_vs_MSS/EMT"
+            assert body["proposal"]["params"]["expression_type"] == "other"
+            body = client.post(
+                f"/api/v1/projects/{pid}/chat", json={"action": "confirm"}
+            ).json()
+            assert body["state"] == "completed", body
+            summary = body["execution"]["summary"]
+            assert summary["expression_type"] == "other"
+            assert summary["inference_type"] == "exploratory"
+            assert summary["contrast"] == "MSI_vs_MSS/EMT"
+    finally:
+        app.dependency_overrides.clear()

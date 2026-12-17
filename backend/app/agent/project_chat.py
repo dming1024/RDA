@@ -595,6 +595,86 @@ def _record_expression_suggestion(
     return value
 
 
+def _matrix_looks_non_count(path: Path, max_rows: int = 50, max_samples: int = 30) -> bool:
+    """Sample a few expression-matrix rows and report non-integer values."""
+    try:
+        with path.open(newline="", encoding="utf-8", errors="replace") as fh:
+            reader = csv.reader(fh)
+            header = next(reader, None)
+            if not header or len(header) < 2:
+                return False
+            for row_idx, row in enumerate(reader):
+                if row_idx >= max_rows:
+                    break
+                for cell in row[1 : 1 + max_samples]:
+                    text = cell.strip()
+                    if not text:
+                        continue
+                    try:
+                        value = float(text)
+                    except ValueError:
+                        return False
+                    if abs(value - round(value)) > 1e-9:
+                        return True
+            return False
+    except OSError:
+        return False
+
+
+def _maybe_infer_expression_type(
+    db: Session,
+    *,
+    task: Task,
+    contract: SkillContract,
+    roots: list[str],
+    trusted: set[str],
+    notes: list[str],
+) -> None:
+    """Infer expression_type=other when sampled counts values are non-integer.
+
+    Only runs for skills that declare ``expression_type`` and never overrides a
+    user-confirmed or upstream-summary value. The suggestion is exposed in the
+    proposal (status=agent_inferred, source=data_inspection) so the user still
+    explicitly confirms it before execution.
+    """
+    if "expression_type" not in contract.params:
+        return
+    ctx_map = get_context_map(db, task.id)
+    row = ctx_map.get("expression_type")
+    if row is not None and row.status == "user_confirmed":
+        return
+    if row is not None and row.source == "upstream_summary":
+        return
+    counts_row = ctx_map.get("counts")
+    value = (counts_row.value_json or {}).get("value") if counts_row is not None else None
+    if not isinstance(value, str) or not Path(value).is_file():
+        return
+    if not (path_is_allowed(value, roots) or value in trusted):
+        return
+    if row is not None and row.source == "data_inspection" and row.status == "agent_inferred":
+        return
+    if not _matrix_looks_non_count(Path(value)):
+        return
+    upsert_field(
+        db,
+        task_id=task.id,
+        key="expression_type",
+        value="other",
+        status="agent_inferred",
+        source="data_inspection",
+        evidence=(
+            f"sampled values in {Path(value).name} are not non-negative integer counts"
+        ),
+        is_required="expression_type" in set(required_keys(contract)),
+    )
+    note_text = (
+        "inferred expression_type=other from sampled expression values "
+        "(confirm in proposal)"
+    )
+    if note_text not in notes:
+        notes.append(note_text)
+
+
 def _prepare_geo_followup(
     db: Session,
     *,
@@ -719,6 +799,17 @@ def _execute_task(
 ) -> ProjectChatResult:
     roots = combined_roots(project.data_root, settings.allowed_root_list())
     trusted, artifact_by_path = _trusted_artifact_map(db, project.id)
+    extra_notes: list[str] = []
+    _maybe_infer_expression_type(
+        db,
+        task=task,
+        contract=contract,
+        roots=roots,
+        trusted=trusted,
+        notes=extra_notes,
+    )
+    if extra_notes:
+        note = _join_notes(note, *extra_notes)
     ctx_map = get_context_map(db, task.id)
     readiness = compute_readiness(
         contract, ctx_map, roots, trusted_paths=trusted
@@ -1098,6 +1189,14 @@ def _resume_task_after_data_root(
     )
 
     trusted, _ = _trusted_artifact_map(db, project.id)
+    _maybe_infer_expression_type(
+        db,
+        task=task,
+        contract=contract,
+        roots=roots,
+        trusted=trusted,
+        notes=notes,
+    )
     ctx_map = get_context_map(db, task.id)
     readiness = compute_readiness(contract, ctx_map, roots, trusted_paths=trusted)
     note_text = _join_notes(*notes)
@@ -1864,6 +1963,14 @@ def handle_project_chat(
     )
 
     trusted, _ = _trusted_artifact_map(db, project.id)
+    _maybe_infer_expression_type(
+        db,
+        task=task,
+        contract=contract,
+        roots=roots,
+        trusted=trusted,
+        notes=notes,
+    )
     ctx_map = get_context_map(db, task.id)
     readiness, proposal = _proposal_from_context(contract, ctx_map, roots, trusted)
     note = _join_notes(*notes)

@@ -212,7 +212,7 @@ def compute_readiness(
             inferred_values[key] = value
         elif (
             row.status == "agent_inferred"
-            and row.source == "upstream_summary"
+            and row.source in ("upstream_summary", "data_inspection")
             and _value_ok(spec, value)
         ):
             # Optional parameter suggested from upstream results is listed in

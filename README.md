@@ -172,4 +172,4 @@ curl -X POST http://127.0.0.1:8000/api/v1/tasks/<task_id>/execute \
 - R 运行时尚未生成 `renv.lock`，分析环境**尚不可复现**。
 - R 运行时镜像构建在当前环境因无法访问 Docker Hub 而**未通过**（见 `runtime/README.md`）。
 - 健康检查只表示服务在线，**不代表分析结果可信**。
-- 测试：后端 174 项通过（`cd backend && .venv/bin/python -m pytest -q`）；前端 `tsc && vite build` 通过。
+- 测试：后端 175 项通过（`cd backend && .venv/bin/python -m pytest -q`）；前端 `tsc && vite build` 通过。
