@@ -84,8 +84,11 @@ def builtin_tool_schemas() -> list[dict[str, Any]]:
                 "description": (
                     "Answer the user's question about the project, previous "
                     "results, artifacts, parameters or data using only the "
-                    "provided project memory, recent messages and results. Do "
-                    "not invent numbers or results."
+                    "provided project memory, recent messages, results and "
+                    "discovered_files previews (columns, sample rows, value "
+                    "counts). For requests to view/inspect a file, answer from "
+                    "its preview instead of calling an analysis skill. Do not "
+                    "invent numbers or results."
                 ),
                 "parameters": {
                     "type": "object",
@@ -166,6 +169,12 @@ TOOL_SYSTEM_PROMPT = (
     "is clear.\n"
     "- Follow each skill tool's description (from skill.md) for triggers, "
     "clarification guidance and parameter meaning.\n"
+    "- If the user only asks to view/inspect/show a data file (e.g. '查看 "
+    "group_table.csv', columns/rows/groups/content), DO NOT call an analysis "
+    "skill. Call 'answer_question' and report what the matching entry in "
+    "discovered_files (its preview: columns, preview_rows, n_rows, "
+    "column_stats) actually shows. Say so if the preview does not contain the "
+    "answer.\n"
     "- For questions about the project/results, call 'answer_question' with an "
     "answer based ONLY on project_memory, recent_messages and provided context; "
     "never invent numbers or biological claims.\n"

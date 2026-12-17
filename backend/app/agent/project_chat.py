@@ -58,6 +58,7 @@ from app.agent.interview import (
 from app.agent.planner import match_inputs_with_llm, plan_with_llm
 from app.agent.rules import (
     ProjectExtraction,
+    requests_file_inspection,
     rule_project_extraction,
 )
 from app.core.config import Settings
@@ -67,6 +68,7 @@ from app.execution.discovery import (
     find_mentioned_file,
     match_inputs_from_files,
 )
+from app.execution.file_preview import format_file_preview, preview_file
 from app.execution.paths import (
     PathNotAllowedError,
     combined_roots,
@@ -1505,6 +1507,48 @@ def _resume_task_after_data_root(
     )
 
 
+_FILE_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_/:])("
+    r"/(?:[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+)"
+    r"|[A-Za-z0-9_][A-Za-z0-9_./-]*\."
+    r"(?:csv|tsv|txt|gmt|json|md|xlsx|rds|h5ad)"
+    r"(?!\.gz)(?:\.gz)?"
+    r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _find_inspection_target(
+    content: str | None,
+    files: list[dict[str, Any]],
+    roots: list[str],
+) -> Path | None:
+    text = content or ""
+    lower = text.lower()
+    # 1) explicit path or filename token in the message
+    for match in _FILE_REF_RE.finditer(text):
+        token = match.group(1).strip().rstrip(".,;:)]}>，。；：！？）】").strip("'\"")
+        if not token:
+            continue
+        if token.startswith("/"):
+            candidate = Path(token)
+            if candidate.is_file() and path_is_allowed(candidate, roots):
+                return candidate.resolve()
+        else:
+            found = find_mentioned_file(files, token)
+            if found is not None:
+                candidate = Path(found["path"])
+                if candidate.is_file() and path_is_allowed(candidate, roots):
+                    return candidate.resolve()
+    # 2) discovered filename mentioned bare anywhere in the message
+    for item in sorted(files, key=lambda f: -len(f["name"])):
+        if item["name"].lower() in lower:
+            candidate = Path(item["path"])
+            if candidate.is_file() and path_is_allowed(candidate, roots):
+                return candidate.resolve()
+    return None
+
+
 def _handle_question(
     db: Session,
     project: Project,
@@ -1727,6 +1771,61 @@ def handle_project_chat(
                     context=list_project_context(db, project.id),
                     note=f"invalid data_root candidate: {data_root_candidate.resolved}",
                 )
+
+    # --- direct read-only file inspection --------------------------------
+    # "查看 group_table.csv" must read the file and answer with its structure,
+    # not be routed to an analysis skill (explore_data etc.).
+    if (
+        action == "message"
+        and content
+        and not attachments
+        and project.data_root
+    ):
+        inspection_target = _find_inspection_target(content, files, roots)
+        if inspection_target is not None and requests_file_inspection(
+            content, has_target=True
+        ):
+            try:
+                preview = preview_file(inspection_target, roots=roots)
+                answer = format_file_preview(preview)
+                payload = {
+                    "intent": "inspect_file",
+                    "file": {
+                        "path": str(inspection_target),
+                        "name": inspection_target.name,
+                    },
+                    "preview": preview,
+                }
+                inspect_note = f"inspected file {inspection_target.name}"
+            except (OSError, PermissionError) as exc:
+                answer = f"无法查看文件 {inspection_target.name}：{exc}"
+                payload = {
+                    "intent": "inspect_file",
+                    "file": {"path": str(inspection_target)},
+                }
+                inspect_note = f"failed to inspect {inspection_target.name}: {exc}"
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=pending["task_id"] if pending else None,
+                role="agent",
+                message_type="text",
+                content=answer,
+                payload=payload,
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state=pending["state"] if pending else "idle",
+                intent="inspect_file",
+                action=action,
+                skill=pending["skill"] if pending else None,
+                task_id=pending["task_id"] if pending else None,
+                assistant=assistant,
+                context=list_project_context(db, project.id),
+                degraded=False,
+                note=inspect_note,
+            )
 
     wants_reject = (
         action == "message"

@@ -43,6 +43,7 @@ SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
 _QUESTION_MARKERS = (
     "为什么", "是什么", "什么", "怎么读", "怎么解释", "解读", "解释", "有哪些",
     "哪些", "多少", "几个", "在哪里", "在哪", "是否", "有没有", "总结", "概括",
+    "查看", "看看", "看下", "看一下", "预览", "打开", "读取",
     "?", "？", "explain", "interpret", "what ", "why ", "how many", "which ",
     "show me the summary", "summarize", "summarise",
 )
@@ -205,6 +206,34 @@ def has_run_verb(content: str | None) -> bool:
 def has_modify_marker(content: str | None) -> bool:
     text = (content or "").lower()
     return _contains_any(text, _MODIFY_MARKERS)
+
+
+_INSPECT_CUES = (
+    "查看", "看看", "看下", "看一下", "看一看", "打开", "预览", "显示", "读取",
+    "读出", "列出", "前几行", "头几行", "表头", "列名", "长什么样", "什么内容",
+    "内容是什么", "inspect", "preview", "view ", "show me", "display", "head ",
+    "first rows", "look at",
+)
+_FILE_QUERY_CUES = (
+    "有哪些", "哪些", "多少", "几个", "什么", "分布", "列名", "表头", "行数",
+    "列数", "样本数", "分组", "内容", "结构", "是否", "有没有", "包含", "长什么样",
+    "how many", "columns", "rows", "groups", "samples",
+)
+
+
+def requests_file_inspection(content: str | None, *, has_target: bool = False) -> bool:
+    """True when the user asks to view/inspect a file rather than run analysis.
+
+    Any run/modify verb disqualifies the request so messages like
+    ``查看 counts.csv 后做差异分析`` still plan an analysis skill.
+    """
+    text = (content or "").strip().lower()
+    if not text:
+        return False
+    if has_run_verb(content) or has_modify_marker(content):
+        return False
+    cues = _INSPECT_CUES + (_FILE_QUERY_CUES if has_target else ())
+    return any(cue in text for cue in cues)
 
 
 def classify_intent(

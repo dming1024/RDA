@@ -31,6 +31,7 @@ from app.agent.tooling import (
     build_tool_definitions,
 )
 from app.execution.discovery import find_mentioned_file
+from app.execution.file_preview import preview_file
 from app.skills.contract import SkillContract, SkillContractError, check_param_value
 from app.skills.registry import SkillRegistry
 
@@ -69,8 +70,13 @@ SYSTEM_PROMPT = (
     "filename keywords.\n"
     "- Mark status 'user_confirmed' only for values the user explicitly stated in "
     "this or earlier turns; use 'agent_inferred' for inferred values.\n"
-    "- For questions, put the answer in 'answer' based only on memory/results; never "
-    "invent numbers or results that are not present in the provided context.\n"
+    "- For questions, put the answer in 'answer' based only on memory/results/file "
+    "previews; never invent numbers or results that are not present in the provided "
+    "context.\n"
+    "- If the user asks to view/inspect/show a file (its columns, rows, sample groups, "
+    "contents), use intent 'question' and answer from the file preview in "
+    "discovered_files; do NOT propose an analysis skill unless the user also asks to "
+    "run an analysis.\n"
     "- If the user is continuing a previous analysis (e.g. enrichment of the previous "
     "DE result, rerun with another method/threshold), prefer next_step/modify_analysis "
     "and reuse memory/artifacts.\n"
@@ -118,6 +124,48 @@ def skill_catalog(
     return catalog
 
 
+def _discovered_file_entries(
+    files: list[dict[str, Any]],
+    content: str | None,
+    *,
+    max_previews: int = 6,
+) -> list[dict[str, Any]]:
+    """Build discovered-file entries; attach bounded previews to key files."""
+    text = (content or "").lower()
+    referenced = [f for f in files if f.get("name", "").lower() in text]
+    chosen: list[dict[str, Any]] = list(referenced[:max_previews])
+    for f in files:
+        if len(chosen) >= max_previews:
+            break
+        if f not in chosen:
+            chosen.append(f)
+    chosen_paths = {f.get("path") for f in chosen}
+    entries: list[dict[str, Any]] = []
+    for f in files:
+        entry: dict[str, Any] = {
+            "rel_path": f["rel_path"],
+            "name": f["name"],
+            "role": f["role"],
+            "suffix": f["suffix"],
+            "columns": f.get("columns", []),
+        }
+        if f.get("path") in chosen_paths:
+            try:
+                pv = preview_file(f["path"], max_rows=3, max_cols=8)
+                entry["preview"] = {
+                    key: pv.get(key)
+                    for key in (
+                        "kind", "columns", "n_columns", "n_rows",
+                        "preview_rows", "column_stats", "note",
+                    )
+                    if key in pv and pv.get(key) not in (None, [])
+                }
+            except Exception:
+                pass
+        entries.append(entry)
+    return entries
+
+
 def build_llm_payload(
     *,
     content: str | None,
@@ -138,16 +186,7 @@ def build_llm_payload(
             "pending_proposal": pending,
             "skills": skill_catalog(registry, include_instructions=include_instructions),
             "project_memory": memory,
-            "discovered_files": [
-                {
-                    "rel_path": f["rel_path"],
-                    "name": f["name"],
-                    "role": f["role"],
-                    "suffix": f["suffix"],
-                    "columns": f.get("columns", []),
-                }
-                for f in files
-            ],
+            "discovered_files": _discovered_file_entries(files, content),
             "recent_messages": recent_messages[-12:],
         },
         ensure_ascii=False,
@@ -557,12 +596,13 @@ def match_inputs_with_llm(
             ],
             "discovered_files": [
                 {
-                    "name": f["name"],
-                    "rel_path": f["rel_path"],
+                    **entry,
                     "path": f["path"],
-                    "columns": f.get("columns", []),
                 }
-                for f in files
+                for entry, f in zip(
+                    _discovered_file_entries(files, user_message),
+                    files,
+                )
             ],
             "user_message": user_message or "",
         },
